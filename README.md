@@ -28,8 +28,11 @@ Read the [blog article](https://taublast.github.io/posts/VideoRecording) about t
 
 ![vlc_0Y0bMKzuHM](https://github.com/user-attachments/assets/21ced7c4-7a05-44bc-ad39-9cfb44c3a4b4)
 
-## What's New  1.10.9.15
+## What's New  1.10.9.16
 
+ * Android: recording starts and stops instantly.
+ * Android: smooth 25 fps video while recording.
+ * Android: sound and picture in sync from first second.
  * The preview comes up live right after the first-launch permission prompts, also when the app asks for the permissions itself before turning the camera on. The camera never starts while the app is in the background. After updating, check your app's first launch: delays or extra `IsOn` calls added around the permission prompts are no longer needed.
  * Fixed a crash when the camera preview starts on iPhone and iPad.
  * Mac: the camera preview is live from the first frame.

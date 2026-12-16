@@ -667,9 +667,13 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
     /// Canvas render thread: the newest preview frame as an image on the canvas's GRContext, sampled from its hardware
     /// buffer without a copy. Null when there is no new frame, or the preview is read back instead (<see cref="GetPreviewImage"/>).
     /// </summary>
-    internal SKImage GetPreviewImageGpu(GRContext context)
+    internal SKImage GetPreviewImageGpu(GRContext context) => TakeHardwareBufferImage(_glPreviewRenderer?.HardwareBuffers, context);
+
+    /// <summary>
+    /// Canvas render thread: the newest frame of the given hardware buffers as an image on the canvas's GRContext.
+    /// </summary>
+    internal SKImage TakeHardwareBufferImage(AhbPreview buffers, GRContext context)
     {
-        var buffers = _glPreviewRenderer?.HardwareBuffers;
         if (buffers == null || buffers.Disabled || context == null)
             return null;
 

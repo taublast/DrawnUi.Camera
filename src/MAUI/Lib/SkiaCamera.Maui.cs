@@ -3894,6 +3894,17 @@ public partial class SkiaCamera : SkiaControl
             _captureVideoEncoder is AndroidCaptureVideoEncoder droidEnc
             && (droidEnc.HasDeliveredPreview || !(NativeControl is NativeCamera { IsGlPreviewRunning: true })))
         {
+            // recording preview in hardware buffers: sampled on the GPU, no copy
+            var hardwareBuffers = droidEnc.HardwareBufferPreview;
+            if (hardwareBuffers != null && !hardwareBuffers.Disabled)
+            {
+                if (Superview != null && NativeControl is NativeCamera recordingCam)
+                {
+                    var gpuImage = recordingCam.TakeHardwareBufferImage(hardwareBuffers, Superview.GetGRContext());
+                    if (gpuImage != null || !hardwareBuffers.Disabled)
+                        return gpuImage;
+                }
+            }
             if (droidEnc.TryAcquirePreviewImage(out var img) && img != null)
                 return img; // renderer takes ownership and must dispose
             return null; // no fallback to raw preview during recording

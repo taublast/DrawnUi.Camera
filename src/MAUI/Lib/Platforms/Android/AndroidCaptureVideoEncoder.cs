@@ -2274,6 +2274,55 @@ namespace DrawnUi.Camera
         /// </summary>
         public bool HasDeliveredPreview { get; private set; }
 
+        AhbPreview _hardwareBufferPreview;
+        bool _hardwareBufferPreviewTried;
+
+        /// <summary>
+        /// The recording preview's hardware buffers (null when not used): the canvas samples them like the camera preview's.
+        /// </summary>
+        internal AhbPreview HardwareBufferPreview => _hardwareBufferPreview;
+
+        /// <summary>
+        /// GL thread, encoder framebuffer complete: downscales it into a hardware buffer the canvas samples, and publishes
+        /// buffers the GPU already finished. Never waits for the GPU. False when hardware buffers cannot be used.
+        /// </summary>
+        bool TryPublishHardwareBufferPreview()
+        {
+            if (!_hardwareBufferPreviewTried)
+            {
+                _hardwareBufferPreviewTried = true;
+                int maxPw = ParentCamera?.NativeControl?.PreviewWidth ?? 800;
+                int pw = Math.Min(_width, maxPw);
+                int ph = Math.Max(1, (int)Math.Round(_height * (pw / (double)_width)));
+                var buffers = new AhbPreview(pw, ph, 5); // one GPU frame in flight on top of written/ready/shown
+                if (buffers.InitGl())
+                    _hardwareBufferPreview = buffers;
+            }
+
+            var preview = _hardwareBufferPreview;
+            if (preview == null || preview.Disabled)
+                return false;
+
+            if (preview.PublishFinished())
+            {
+                HasDeliveredPreview = true;
+                PreviewAvailable?.Invoke(this, EventArgs.Empty);
+            }
+
+            int index = preview.BeginWrite();
+            if (index < 0)
+                return true; // the canvas holds every buffer: skip this preview frame
+
+            // bilinear downscale + Y-flip (encoder surface is bottom-up), as GlPreviewScaler does
+            GLES30.GlBindFramebuffer(GLES30.GlReadFramebuffer, 0);
+            GLES30.GlBindFramebuffer(GLES30.GlDrawFramebuffer, preview.Framebuffer(index));
+            GLES30.GlBlitFramebuffer(0, 0, _width, _height, 0, preview.Height, preview.Width, 0,
+                GLES20.GlColorBufferBit, GLES20.GlLinear);
+            GLES20.GlBindFramebuffer(GLES20.GlFramebuffer, 0);
+            preview.SubmitWrite(index);
+            return true;
+        }
+
         public void SignalGpuFrame(
             TimeSpan timestamp,
             Action<DrawableFrame> frameProcessor,
@@ -2460,7 +2509,11 @@ namespace DrawnUi.Camera
                     // A synchronous GL readback preserves the final frame without the snapshot aliasing
                     // that can make RenderFrameForRecording look like it is feeding back into itself.
                     
-                    if (AndroidCameraProcessingFlags.UsePreviewGlScalerOnGpuPathWhenRecording)
+                    if (TryPublishHardwareBufferPreview())
+                    {
+                        // preview in hardware buffers sampled by the canvas: no readback, no GPU wait here
+                    }
+                    else if (AndroidCameraProcessingFlags.UsePreviewGlScalerOnGpuPathWhenRecording)
                     {
                         // GPU-native preview generation (glBlitFramebuffer + async PBO, mirrors MetalPreviewScaler).
                         // Downscale on GPU first, then read back only the small buffer (~900KB vs ~8MB).
@@ -4291,6 +4344,10 @@ namespace DrawnUi.Camera
                 _gpuFrameProvider = null;
                 _useGpuCameraPath = false;
             }
+
+            _hardwareBufferPreview?.ReleaseGl();
+            _hardwareBufferPreview = null;
+            _hardwareBufferPreviewTried = false;
 
             _cpuSurface?.Dispose();
             _cpuSurface = null;

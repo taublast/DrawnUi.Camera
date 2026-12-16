@@ -2603,6 +2603,14 @@ namespace DrawnUi.Camera
 
                 EncodedFrameCount++;
 
+                // show this frame's preview now, not with the next camera frame: the GPU had the encoding time to
+                // finish it, the rest is waited here, within the frame budget, when this thread would idle anyway
+                if (_hardwareBufferPreview != null && _hardwareBufferPreview.PublishFinished(20_000_000))
+                {
+                    HasDeliveredPreview = true;
+                    PreviewAvailable?.Invoke(this, EventArgs.Empty);
+                }
+
                 // Notify SkiaCamera for FPS tracking
                 OnGpuFrameProcessed?.Invoke();
             }

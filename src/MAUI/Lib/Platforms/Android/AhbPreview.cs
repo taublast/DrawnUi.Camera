@@ -252,21 +252,27 @@ namespace DrawnUi.Camera
 
         /// <summary>
         /// GL thread: publishes the newest submitted buffer the GPU finished (older finished ones are freed).
+        /// <paramref name="waitNs"/> = how long to wait for the newest submitted one, 0 = only check.
         /// True when a new frame went to the canvas.
         /// </summary>
-        public bool PublishFinished()
+        public bool PublishFinished(ulong waitNs = 0)
         {
             var clientWait = (delegate* unmanaged<IntPtr, IntPtr, int, ulong, int>)eglGetProcAddress("eglClientWaitSyncKHR");
             var destroySync = (delegate* unmanaged<IntPtr, IntPtr, int>)eglGetProcAddress("eglDestroySyncKHR");
             if (clientWait == null || destroySync == null)
                 return false;
 
+            int last = -1;
+            for (int i = 0; i < Count; i++)
+                if (_pendingSync[i] != IntPtr.Zero && (last < 0 || _pendingOrder[i] > _pendingOrder[last]))
+                    last = i;
+
             int newest = -1;
             for (int i = 0; i < Count; i++)
             {
                 if (_pendingSync[i] == IntPtr.Zero)
                     continue;
-                if (clientWait(_eglDisplay, _pendingSync[i], 0, 0UL) != 0x30F6) // EGL_CONDITION_SATISFIED_KHR
+                if (clientWait(_eglDisplay, _pendingSync[i], 0, i == last ? waitNs : 0UL) != 0x30F6) // EGL_CONDITION_SATISFIED_KHR
                     continue;
                 destroySync(_eglDisplay, _pendingSync[i]);
                 _pendingSync[i] = IntPtr.Zero;

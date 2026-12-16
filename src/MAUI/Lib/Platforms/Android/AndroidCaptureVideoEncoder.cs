@@ -148,6 +148,7 @@ namespace DrawnUi.Camera
         private long _liveVideoStartTimestampNs = -1;
         private long _videoTimestampBaseNs = -1;
         private bool _videoClockMismatchDetected;
+        private long _videoClockOffsetNs;
         private long _audioPtsOffsetUs = 0;
         /// <summary>
         /// Inline A/V sync: first video PTS (µs) actually written to muxer.
@@ -4070,15 +4071,7 @@ namespace DrawnUi.Camera
             // matching the prerecording path behavior. Audio also uses CaptureStartAbsoluteNs.
             if (UseSharedMediaOriginForLiveSync && CaptureStartAbsoluteNs > 0 && absoluteVideoTimestampNs > 0)
             {
-                if (_videoTimestampBaseNs < 0)
-                {
-                    _videoTimestampBaseNs = absoluteVideoTimestampNs;
-                    // Detect clock domain mismatch: SurfaceTexture.Timestamp may use CLOCK_BOOTTIME
-                    // on devices with SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME while CaptureStartAbsoluteNs
-                    // uses CLOCK_MONOTONIC. The delta includes total device suspend time (hours).
-                    _videoClockMismatchDetected = Math.Abs(absoluteVideoTimestampNs - CaptureStartAbsoluteNs) > 5_000_000_000L;
-                }
-                long relativeNs = absoluteVideoTimestampNs - (_videoClockMismatchDetected ? _videoTimestampBaseNs : CaptureStartAbsoluteNs);
+                long relativeNs = VideoNsSinceCaptureStart(absoluteVideoTimestampNs);
                 if (relativeNs < 0)
                 {
                     relativeNs = 0;
@@ -4094,12 +4087,7 @@ namespace DrawnUi.Camera
             // eliminating drift from DateTime.Now which was the old fallback.
             if (UseMonotonicVideoPts && CaptureStartAbsoluteNs > 0 && absoluteVideoTimestampNs > 0)
             {
-                if (_videoTimestampBaseNs < 0)
-                {
-                    _videoTimestampBaseNs = absoluteVideoTimestampNs;
-                    _videoClockMismatchDetected = Math.Abs(absoluteVideoTimestampNs - CaptureStartAbsoluteNs) > 5_000_000_000L;
-                }
-                long relativeNs = absoluteVideoTimestampNs - (_videoClockMismatchDetected ? _videoTimestampBaseNs : CaptureStartAbsoluteNs);
+                long relativeNs = VideoNsSinceCaptureStart(absoluteVideoTimestampNs);
                 if (relativeNs < 0)
                 {
                     relativeNs = 0;
@@ -4113,6 +4101,35 @@ namespace DrawnUi.Camera
             long fallbackPtsNs = fallbackTimestamp.Ticks * 100L;
             frameTimestamp = fallbackTimestamp;
             return fallbackPtsNs;
+        }
+
+        /// <summary>
+        /// Video frame time since <see cref="CaptureStartAbsoluteNs"/> (CLOCK_MONOTONIC, the audio clock too).
+        /// Camera frames carry CLOCK_BOOTTIME on devices with SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME; BOOTTIME runs
+        /// ahead of MONOTONIC by the device's total sleep time, so such frames are converted to MONOTONIC here.
+        /// Measuring video from its first frame instead would put the sound late by the time from start to first frame.
+        /// </summary>
+        private long VideoNsSinceCaptureStart(long absoluteVideoTimestampNs)
+        {
+            if (_videoTimestampBaseNs < 0)
+            {
+                _videoTimestampBaseNs = absoluteVideoTimestampNs;
+                _videoClockOffsetNs = 0;
+                _videoClockMismatchDetected = false;
+                if (Math.Abs(absoluteVideoTimestampNs - CaptureStartAbsoluteNs) > 5_000_000_000L)
+                {
+                    // BOOTTIME - MONOTONIC, sampled together
+                    long bootToMonotonicNs = Android.OS.SystemClock.ElapsedRealtimeNanos() - Super.GetCurrentTimeNanos();
+                    if (Math.Abs(absoluteVideoTimestampNs - bootToMonotonicNs - CaptureStartAbsoluteNs) <= 5_000_000_000L)
+                        _videoClockOffsetNs = bootToMonotonicNs;
+                    else
+                        _videoClockMismatchDetected = true; // unknown clock: fall back to the first frame
+                }
+            }
+
+            return _videoClockMismatchDetected
+                ? absoluteVideoTimestampNs - _videoTimestampBaseNs
+                : absoluteVideoTimestampNs - _videoClockOffsetNs - CaptureStartAbsoluteNs;
         }
 
         private long GetOrInitializeSharedMediaOrigin(long absoluteTimestampNs)

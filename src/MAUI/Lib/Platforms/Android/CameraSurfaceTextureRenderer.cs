@@ -13,6 +13,7 @@ namespace DrawnUi.Camera
     public class CameraSurfaceTextureRenderer : IDisposable
     {
         private SurfaceTexture _surfaceTexture;
+        private bool _external;
         private Surface _cameraSurface;
         private int _oesTextureId;
         private OesTextureShader _shader;
@@ -41,9 +42,17 @@ namespace DrawnUi.Camera
         /// </summary>
         /// <param name="width">Frame width</param>
         /// <param name="height">Frame height</param>
-        public bool Initialize(int width, int height)
+        public bool Initialize(int width, int height) => Initialize(width, height, null, null);
+
+        /// <summary>
+        /// Initialize with a detached SurfaceTexture owned by the camera (it already streams to it):
+        /// the texture is attached to the current GL context and detached again on Dispose, never released here.
+        /// Must be called on GL thread with valid EGL context.
+        /// </summary>
+        public bool Initialize(int width, int height, SurfaceTexture external, Surface externalSurface)
         {
             if (_initialized) return true;
+            _external = external != null;
 
             try
             {
@@ -62,9 +71,20 @@ namespace DrawnUi.Camera
                 GLES20.GlTexParameteri(GLES11Ext.GlTextureExternalOes, GLES20.GlTextureWrapT, GLES20.GlClampToEdge);
                 GLES20.GlBindTexture(GLES11Ext.GlTextureExternalOes, 0);
 
-                // Create SurfaceTexture from OES texture
-                _surfaceTexture = new SurfaceTexture(_oesTextureId);
-                _surfaceTexture.SetDefaultBufferSize(width, height);
+                if (_external)
+                {
+                    _surfaceTexture = external;
+                    _surfaceTexture.AttachToGLContext(_oesTextureId);
+                    // frames left queued by the previous user would block the camera's next ones
+                    // (no OnFrameAvailable until the queue frees): latching drops them
+                    try { _surfaceTexture.UpdateTexImage(); } catch { }
+                }
+                else
+                {
+                    // Create SurfaceTexture from OES texture
+                    _surfaceTexture = new SurfaceTexture(_oesTextureId);
+                    _surfaceTexture.SetDefaultBufferSize(width, height);
+                }
 
                 // Set up frame available listener with a Handler
                 // CRITICAL: Must provide a Handler with a Looper, otherwise callbacks won't be delivered
@@ -75,7 +95,7 @@ namespace DrawnUi.Camera
                 System.Diagnostics.Debug.WriteLine("[CameraSurfaceTextureRenderer] Frame listener set with MainLooper handler");
 
                 // Create Surface for Camera2 output target
-                _cameraSurface = new Surface(_surfaceTexture);
+                _cameraSurface = _external ? externalSurface : new Surface(_surfaceTexture);
 
                 // Initialize shader
                 _shader = new OesTextureShader();
@@ -245,13 +265,31 @@ namespace DrawnUi.Camera
             _frameListener?.Dispose();
             _frameListener = null;
 
-            _cameraSurface?.Release();
-            _cameraSurface?.Dispose();
-            _cameraSurface = null;
+            if (_external)
+            {
+                // the camera owns it: stop listening, hand the texture back detached
+                try
+                {
+                    _surfaceTexture?.SetOnFrameAvailableListener(null);
+                    _surfaceTexture?.DetachFromGLContext();
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine($"[CameraSurfaceTextureRenderer] Detach external: {ex.Message}");
+                }
+                _cameraSurface = null;
+                _surfaceTexture = null;
+            }
+            else
+            {
+                _cameraSurface?.Release();
+                _cameraSurface?.Dispose();
+                _cameraSurface = null;
 
-            _surfaceTexture?.Release();
-            _surfaceTexture?.Dispose();
-            _surfaceTexture = null;
+                _surfaceTexture?.Release();
+                _surfaceTexture?.Dispose();
+                _surfaceTexture = null;
+            }
 
             if (_oesTextureId != 0)
             {

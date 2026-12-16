@@ -73,12 +73,18 @@ namespace DrawnUi.Camera
         /// </summary>
         /// <param name="width">Frame width</param>
         /// <param name="height">Frame height</param>
-        public bool Initialize(int width, int height)
+        public bool Initialize(int width, int height) => Initialize(width, height, null, null);
+
+        /// <summary>
+        /// Initialize on a camera-owned detached SurfaceTexture (see CameraSurfaceTextureRenderer).
+        /// Must be called on GL thread with valid EGL context.
+        /// </summary>
+        public bool Initialize(int width, int height, SurfaceTexture external, Surface externalSurface)
         {
             DestroyExistingRenderer();
 
             _renderer = new CameraSurfaceTextureRenderer();
-            if (!_renderer.Initialize(width, height))
+            if (!_renderer.Initialize(width, height, external, externalSurface))
             {
                 System.Diagnostics.Debug.WriteLine("[GpuCameraFrameProvider] Failed to initialize renderer");
                 DestroyExistingRenderer();
@@ -196,6 +202,9 @@ namespace DrawnUi.Camera
 
             if (signaled)
             {
+                // the frame just latched: the callback's timestamp can still be the previously latched one
+                if (currTimestamp != 0)
+                    timestampNs = currTimestamp;
                 return true;
             }
 

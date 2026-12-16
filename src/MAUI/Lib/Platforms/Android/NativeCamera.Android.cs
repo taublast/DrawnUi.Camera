@@ -971,6 +971,63 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
 
     // GPU camera path: SurfaceTexture surface for zero-copy frame capture
     private Surface _gpuCameraSurface;
+
+    // Video mode: a detached SurfaceTexture kept in the preview session as a second output at the
+    // recording size, so recording starts and stops by switching the repeating request instead of
+    // rebuilding the session (a rebuild stops the stream for ~0.5 s).
+    private SurfaceTexture _standbyVideoTexture;
+    private Surface _standbyVideoSurface;
+    private int _standbyVideoWidth, _standbyVideoHeight;
+    private bool _sessionHasStandbyVideo;
+
+    /// <summary>
+    /// Detached SurfaceTexture that the current preview session already streams to (untargeted) in video mode,
+    /// or null. A recording encoder attaches it to its own GL context instead of creating a new camera surface.
+    /// </summary>
+    public SurfaceTexture StandbyVideoTexture => _sessionHasStandbyVideo ? _standbyVideoTexture : null;
+
+    /// <summary>
+    /// Camera output surface of <see cref="StandbyVideoTexture"/>, or null.
+    /// </summary>
+    public Surface StandbyVideoSurface => _sessionHasStandbyVideo ? _standbyVideoSurface : null;
+
+    void EnsureStandbyVideoSurface()
+    {
+        bool wanted = _useGlPreview
+                      && FormsControl?.CaptureMode == CaptureModeType.Video
+                      && Android.OS.Build.VERSION.SdkInt >= Android.OS.BuildVersionCodes.O;
+        int w = 0, h = 0;
+        if (wanted)
+        {
+            var format = GetCurrentVideoFormat();
+            w = format?.Width ?? 0;
+            h = format?.Height ?? 0;
+            wanted = w > 0 && h > 0;
+        }
+
+        if (_standbyVideoTexture != null && (!wanted || w != _standbyVideoWidth || h != _standbyVideoHeight))
+            ReleaseStandbyVideoSurface();
+
+        if (wanted && _standbyVideoTexture == null)
+        {
+            _standbyVideoTexture = new SurfaceTexture(false); // created detached, attached by the encoder
+            _standbyVideoTexture.SetDefaultBufferSize(w, h);
+            _standbyVideoSurface = new Surface(_standbyVideoTexture);
+            _standbyVideoWidth = w;
+            _standbyVideoHeight = h;
+        }
+    }
+
+    void ReleaseStandbyVideoSurface()
+    {
+        _sessionHasStandbyVideo = false;
+        _standbyVideoSurface?.Release();
+        _standbyVideoSurface?.Dispose();
+        _standbyVideoSurface = null;
+        _standbyVideoTexture?.Release();
+        _standbyVideoTexture?.Dispose();
+        _standbyVideoTexture = null;
+    }
     private bool _useGpuCameraPath;
     public bool IsGpuCameraPathActive => _useGpuCameraPath && _gpuCameraSurface != null;
 
@@ -1835,6 +1892,8 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
             mStateCallback = null;
             mCaptureCallback = null;
 
+            ReleaseStandbyVideoSurface();
+
             // Stop GPU preview renderer if active
             if (_glPreviewRenderer != null)
             {
@@ -2322,6 +2381,10 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
             var previewSurface = GetActivePreviewSurface();
 
             var surfaces = new List<Surface> { previewSurface };
+            EnsureStandbyVideoSurface();
+            _sessionHasStandbyVideo = _standbyVideoSurface != null;
+            if (_sessionHasStandbyVideo)
+                surfaces.Add(_standbyVideoSurface);
             // Never include the still-capture surface in the preview session.
             // Having a full-resolution ImageReader in the session forces the ISP to maintain
             // its full-res pipeline on every frame, throttling preview FPS to ~17fps even when
@@ -2355,11 +2418,16 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
             return;
         }
 
-        // Stop GL preview renderer — encoder takes over the camera stream
-        if (_useGlPreview && _glPreviewRenderer != null)
+        bool onStandby = !AndroidCameraProcessingFlags.UseLegacyDualStreamPreviewDuringRecording
+                         && _sessionHasStandbyVideo && CaptureSession != null
+                         && ReferenceEquals(gpuSurface, _standbyVideoSurface)
+                         && _useGlPreview && _glPreviewRenderer != null;
+
+        // Stop GL preview renderer — encoder takes over the camera stream.
+        // On the standby surface it keeps running until the encoder shows its first frame (CompleteGpuRecordingHandover).
+        if (!onStandby && _useGlPreview && _glPreviewRenderer != null)
         {
             _glPreviewRenderer.Stop();
-            System.Diagnostics.Debug.WriteLine("[NativeCamera] GL preview stopped for GPU camera session");
         }
 
         try
@@ -2438,6 +2506,18 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
                 Debug.WriteLine($"[NativeCamera GPU] Error setting FPS range: {ex.Message}");
             }
 
+            if (onStandby)
+            {
+                // the running session already streams to this surface: switch the request only,
+                // the preview surface stays a target until the encoder delivers its first preview frame
+                mPreviewRequestBuilder.AddTarget(_glPreviewRenderer.GetCameraOutputSurface());
+                SetPreviewOptions(mPreviewRequestBuilder);
+                mPreviewRequest = mPreviewRequestBuilder.Build();
+                CaptureSession.SetRepeatingRequest(mPreviewRequest, mCaptureCallback, mBackgroundHandler);
+                System.Diagnostics.Debug.WriteLine("[NativeCamera] GPU recording on the running session (standby surface)");
+                return;
+            }
+
             System.Diagnostics.Debug.WriteLine(
                 useDualStreamPreview
                     ? $"[NativeCamera] Creating GPU camera session with {surfaces.Count} surfaces — dual-stream test mode"
@@ -2458,6 +2538,71 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
     }
 
     /// <summary>
+    /// True while the GL preview renderer delivers camera frames.
+    /// </summary>
+    public bool IsGlPreviewRunning => _useGlPreview && _glPreviewRenderer != null && _glPreviewRenderer.IsRunning;
+
+    /// <summary>
+    /// Recording on the standby surface: once the encoder shows its first frame, the camera stops feeding
+    /// the preview surface and the GL preview stops (preview then comes from the recording, as on every path).
+    /// </summary>
+    public void CompleteGpuRecordingHandover()
+    {
+        lock (_handoverLock)
+        {
+            if (!_useGpuCameraPath || _glPreviewRenderer == null || !_glPreviewRenderer.IsRunning || CaptureSession == null)
+                return;
+            try
+            {
+                mPreviewRequestBuilder.RemoveTarget(_glPreviewRenderer.GetCameraOutputSurface());
+                mPreviewRequest = mPreviewRequestBuilder.Build();
+                CaptureSession.SetRepeatingRequest(mPreviewRequest, mCaptureCallback, mBackgroundHandler);
+            }
+            catch (Exception e)
+            {
+                Debug.WriteLine($"[NativeCamera] CompleteGpuRecordingHandover: {e.Message}");
+            }
+            _glPreviewRenderer.Stop();
+        }
+    }
+
+    readonly object _handoverLock = new();
+
+    bool RestorePreviewRequest()
+    {
+        try
+        {
+            var builder = mCameraDevice.CreateCaptureRequest(CameraTemplate.Preview);
+            ApplyPreviewVideoStabilization(builder);
+            if (mFlashSupported)
+            {
+                builder.Set(CaptureRequest.ControlAeMode, (int)ControlAEMode.On);
+                builder.Set(CaptureRequest.FlashMode, (int)(_isTorchOn ? Android.Hardware.Camera2.FlashMode.Torch : Android.Hardware.Camera2.FlashMode.Off));
+            }
+            try
+            {
+                var manager = (CameraManager)Platform.CurrentActivity.GetSystemService(Context.CameraService);
+                ApplyExposureFriendlyAeFpsRange(builder, manager.GetCameraCharacteristics(CameraId), 30, "NativeCamera Preview");
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"[NativeCamera] Error setting preview FPS range: {ex.Message}");
+            }
+            builder.AddTarget(_glPreviewRenderer.GetCameraOutputSurface());
+            SetPreviewOptions(builder);
+            mPreviewRequestBuilder = builder;
+            mPreviewRequest = builder.Build();
+            CaptureSession.SetRepeatingRequest(mPreviewRequest, mCaptureCallback, mBackgroundHandler);
+            return true;
+        }
+        catch (Exception e)
+        {
+            System.Diagnostics.Debug.WriteLine($"[NativeCamera] RestorePreviewRequest failed: {e.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Stop using GPU camera path and immediately create a new preview Camera2 session.
     /// Camera2 must always have a valid session with a valid surface — leaving it with a broken
     /// session (dead encoder surface) causes the device to error out.
@@ -2465,14 +2610,28 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
     /// </summary>
     public void StopGpuCameraSession()
     {
+        lock (_handoverLock)
+            StopGpuCameraSessionLocked();
+    }
+
+    void StopGpuCameraSessionLocked()
+    {
         if (!_useGpuCameraPath) return;
 
+        bool onStandby = ReferenceEquals(_gpuCameraSurface, _standbyVideoSurface) && _sessionHasStandbyVideo && CaptureSession != null;
         _useGpuCameraPath = false;
         _gpuCameraSurface = null;
 
-        // Immediately create new Camera2 session so the device doesn't sit with a broken session.
-        // Frames will go to the GL preview's SurfaceTexture (buffered until GL thread starts).
-        CreateCameraPreviewSession();
+        if (onStandby && _useGlPreview && _glPreviewRenderer != null && RestorePreviewRequest())
+        {
+            // same session: back to the preview request, no rebuild
+        }
+        else
+        {
+            // Immediately create new Camera2 session so the device doesn't sit with a broken session.
+            // Frames will go to the GL preview's SurfaceTexture (buffered until GL thread starts).
+            CreateCameraPreviewSession();
+        }
 
         if (_useGlPreview)
         {

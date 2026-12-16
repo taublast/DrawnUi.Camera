@@ -108,6 +108,11 @@ namespace DrawnUi.Camera
         public Func<bool> ShouldGeneratePreviewFrame { get; set; }
 
         public bool IsInitialized => _initialized;
+
+        /// <summary>
+        /// True between Start and Stop.
+        /// </summary>
+        public bool IsRunning => _running;
         public int PreviewWidth => _previewWidth;
         public int PreviewHeight => _previewHeight;
 

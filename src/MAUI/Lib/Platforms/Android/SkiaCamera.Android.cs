@@ -1319,7 +1319,11 @@ public partial class SkiaCamera
             {
                 // Pass raw camera dimensions for SurfaceTexture - camera outputs frames in native orientation
                 // Transform matrix from SurfaceTexture handles rotation to match encoder dimensions
-                useGpuCameraPath = androidEncoder.InitializeGpuCameraPath(UnmirrorSelfieClip, rawWidth, rawHeight);
+                // live recording reuses the standby surface the preview session already streams to (no session rebuild);
+                // pre-recording hands over between two encoders, so it keeps its own surfaces
+                var standbyCam = !IsPreRecording ? NativeControl as NativeCamera : null;
+                useGpuCameraPath = androidEncoder.InitializeGpuCameraPath(UnmirrorSelfieClip, rawWidth, rawHeight,
+                    standbyCam?.StandbyVideoTexture, standbyCam?.StandbyVideoSurface);
                 if (useGpuCameraPath)
                 {
                     Debug.WriteLine($"[StartRealtimeVideoProcessing] GPU camera path ENABLED (camera={rawWidth}x{rawHeight})");
@@ -1442,6 +1446,18 @@ public partial class SkiaCamera
 
                     // Create camera session with GPU surface and target FPS
                     androidCam.CreateGpuCameraSession(gpuSurface, fps);
+
+                    if (androidCam.IsGlPreviewRunning)
+                    {
+                        // standby surface: camera preview stays on screen until the recording's first preview frame
+                        EventHandler handover = null;
+                        handover = (s, e) =>
+                        {
+                            gpuEncoder.PreviewAvailable -= handover;
+                            Task.Run(androidCam.CompleteGpuRecordingHandover);
+                        };
+                        gpuEncoder.PreviewAvailable += handover;
+                    }
 
                     // Set up SurfaceTexture frame callback
                     // CRITICAL: OnFrameAvailable fires on arbitrary Android thread, NOT EGL context thread!

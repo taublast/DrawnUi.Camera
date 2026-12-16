@@ -2269,6 +2269,11 @@ namespace DrawnUi.Camera
         /// Called from camera OnFrameAvailable callback - MUST BE FAST!
         /// Just stores context and signals, no heavy work here.
         /// </summary>
+        /// <summary>
+        /// True once this encoder produced its first preview frame; until then the camera's own preview stays on screen.
+        /// </summary>
+        public bool HasDeliveredPreview { get; private set; }
+
         public void SignalGpuFrame(
             TimeSpan timestamp,
             Action<DrawableFrame> frameProcessor,
@@ -2491,6 +2496,7 @@ namespace DrawnUi.Camera
                                     _latestPreviewImage = previewImage;
                                 }
 
+                                HasDeliveredPreview = true;
                                 PreviewAvailable?.Invoke(this, EventArgs.Empty);
                             }
                         }
@@ -2568,6 +2574,14 @@ namespace DrawnUi.Camera
         /// <param name="cameraWidth">Camera's native output width (before rotation correction)</param>
         /// <param name="cameraHeight">Camera's native output height (before rotation correction)</param>
         public bool InitializeGpuCameraPath(bool isFrontCamera, int cameraWidth = 0, int cameraHeight = 0)
+            => InitializeGpuCameraPath(isFrontCamera, cameraWidth, cameraHeight, null, null);
+
+        /// <summary>
+        /// Same, on a camera-owned detached SurfaceTexture the running camera session already streams to,
+        /// so recording starts without a camera session rebuild.
+        /// </summary>
+        public bool InitializeGpuCameraPath(bool isFrontCamera, int cameraWidth, int cameraHeight,
+            Android.Graphics.SurfaceTexture external, Surface externalSurface)
         {
             if (!GpuCameraFrameProvider.IsSupported())
             {
@@ -2582,10 +2596,10 @@ namespace DrawnUi.Camera
                 return false;
             }
 
-            return RunOnGlThread(() => InitializeGpuCameraPathOnGlThread(isFrontCamera, cameraWidth, cameraHeight));
+            return RunOnGlThread(() => InitializeGpuCameraPathOnGlThread(isFrontCamera, cameraWidth, cameraHeight, external, externalSurface));
         }
 
-        private bool InitializeGpuCameraPathOnGlThread(bool isFrontCamera, int cameraWidth, int cameraHeight)
+        private bool InitializeGpuCameraPathOnGlThread(bool isFrontCamera, int cameraWidth, int cameraHeight, Android.Graphics.SurfaceTexture external, Surface externalSurface)
         {
             try
             {
@@ -2599,7 +2613,7 @@ namespace DrawnUi.Camera
                 int surfaceH = cameraHeight > 0 ? cameraHeight : _height;
 
                 _gpuFrameProvider = new GpuCameraFrameProvider();
-                if (!_gpuFrameProvider.Initialize(surfaceW, surfaceH))
+                if (!_gpuFrameProvider.Initialize(surfaceW, surfaceH, external, externalSurface))
                 {
                     System.Diagnostics.Debug.WriteLine("[AndroidEncoder] Failed to initialize GpuCameraFrameProvider");
                     _gpuFrameProvider?.Dispose();
@@ -4116,15 +4130,16 @@ namespace DrawnUi.Camera
                 _videoTimestampBaseNs = absoluteVideoTimestampNs;
                 _videoClockOffsetNs = 0;
                 _videoClockMismatchDetected = false;
-                if (Math.Abs(absoluteVideoTimestampNs - CaptureStartAbsoluteNs) > 5_000_000_000L)
-                {
-                    // BOOTTIME - MONOTONIC, sampled together
-                    long bootToMonotonicNs = Android.OS.SystemClock.ElapsedRealtimeNanos() - Super.GetCurrentTimeNanos();
-                    if (Math.Abs(absoluteVideoTimestampNs - bootToMonotonicNs - CaptureStartAbsoluteNs) <= 5_000_000_000L)
-                        _videoClockOffsetNs = bootToMonotonicNs;
-                    else
-                        _videoClockMismatchDetected = true; // unknown clock: fall back to the first frame
-                }
+                // a fresh frame was captured a moment ago: its timestamp sits next to "now" of the clock it uses
+                // (BOOTTIME or MONOTONIC, they differ by the time spent in deep sleep)
+                long nowMonotonicNs = Super.GetCurrentTimeNanos();
+                long nowBootNs = Android.OS.SystemClock.ElapsedRealtimeNanos();
+                long fromMonotonic = Math.Abs(absoluteVideoTimestampNs - nowMonotonicNs);
+                long fromBoot = Math.Abs(absoluteVideoTimestampNs - nowBootNs);
+                if (fromBoot < fromMonotonic)
+                    _videoClockOffsetNs = nowBootNs - nowMonotonicNs;
+                if (Math.Min(fromBoot, fromMonotonic) > 5_000_000_000L)
+                    _videoClockMismatchDetected = true; // unknown clock: fall back to the first frame
             }
 
             return _videoClockMismatchDetected

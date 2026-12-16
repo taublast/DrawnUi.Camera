@@ -3891,7 +3891,8 @@ public partial class SkiaCamera : SkiaControl
 #elif ANDROID
         // While recording on Android, mirror the composed encoder frames into the preview (no second camera feed)
         if ((IsRecording || IsPreRecording) && UseRecordingFramesForPreview &&
-            _captureVideoEncoder is AndroidCaptureVideoEncoder droidEnc)
+            _captureVideoEncoder is AndroidCaptureVideoEncoder droidEnc
+            && (droidEnc.HasDeliveredPreview || !(NativeControl is NativeCamera { IsGlPreviewRunning: true })))
         {
             if (droidEnc.TryAcquirePreviewImage(out var img) && img != null)
                 return img; // renderer takes ownership and must dispose

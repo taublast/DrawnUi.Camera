@@ -28,8 +28,9 @@ Read the [blog article](https://taublast.github.io/posts/VideoRecording) about t
 
 ![vlc_0Y0bMKzuHM](https://github.com/user-attachments/assets/21ced7c4-7a05-44bc-ad39-9cfb44c3a4b4)
 
-## What's New  1.10.9.17
+## What's New  1.10.9.18
 
+ * Android: photos and videos save to gallery without asking for storage permission.
  * Android: video starts recording right when you press the button.
  * Android: filters show on the preview from first moment of recording.
  * Android: recording starts and stops instantly.

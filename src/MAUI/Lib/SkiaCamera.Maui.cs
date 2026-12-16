@@ -4489,10 +4489,8 @@ public partial class SkiaCamera : SkiaControl
 #elif ANDROID
                     if (Android.OS.Build.VERSION.SdkInt >= Android.OS.BuildVersionCodes.Q)
                     {
-                        var readStatus = await Permissions.CheckStatusAsync<Permissions.StorageRead>();
-                        if (readStatus != PermissionStatus.Granted)
-                            readStatus = await Permissions.RequestAsync<Permissions.StorageRead>();
-                        allGranted = readStatus == PermissionStatus.Granted;
+                        // Android 10+: saving to the gallery (MediaStore) and reading back the app's own
+                        // files need no permission; the old storage permissions cannot be granted on 13+
                     }
                     else
                     {
@@ -4686,8 +4684,8 @@ public partial class SkiaCamera : SkiaControl
 #elif ANDROID
                     if (Android.OS.Build.VERSION.SdkInt >= Android.OS.BuildVersionCodes.Q)
                     {
-                        var readStatus = await Permissions.CheckStatusAsync<Permissions.StorageRead>();
-                        allGranted = readStatus == PermissionStatus.Granted;
+                        // Android 10+: saving to the gallery (MediaStore) and reading back the app's own
+                        // files need no permission; the old storage permissions cannot be granted on 13+
                     }
                     else
                     {

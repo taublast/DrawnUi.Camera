@@ -489,17 +489,10 @@ public partial class SkiaCamera
     /// </summary>
     public async Task<bool> RequestGalleryPermissions()
     {
-        // Android 10+ uses MediaStore scoped access; request read media on modern OS (Tiramisu+)
+        // Android 10+: saving to the gallery (MediaStore) and reading back the app's own files need
+        // no permission; the old storage permissions cannot be granted on 13+
         if (Android.OS.Build.VERSION.SdkInt >= Android.OS.BuildVersionCodes.Q)
-        {
-            var readStatus = await Permissions.CheckStatusAsync<Permissions.StorageRead>();
-            if (readStatus != PermissionStatus.Granted)
-            {
-                readStatus = await Permissions.RequestAsync<Permissions.StorageRead>();
-            }
-
-            return readStatus == PermissionStatus.Granted;
-        }
+            return true;
 
         // Legacy external storage write for Android 9 and below
         var writeStatus = await Permissions.CheckStatusAsync<Permissions.StorageWrite>();

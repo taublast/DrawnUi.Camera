@@ -3890,9 +3890,7 @@ public partial class SkiaCamera : SkiaControl
         }
 #elif ANDROID
         // While recording on Android, mirror the composed encoder frames into the preview (no second camera feed)
-        if ((IsRecording || IsPreRecording) && UseRecordingFramesForPreview &&
-            _captureVideoEncoder is AndroidCaptureVideoEncoder droidEnc
-            && (droidEnc.HasDeliveredPreview || !(NativeControl is NativeCamera { IsGlPreviewRunning: true })))
+        if (_previewSourceIsRecorder && _captureVideoEncoder is AndroidCaptureVideoEncoder droidEnc)
         {
             // recording preview in hardware buffers: sampled on the GPU, no copy
             var hardwareBuffers = droidEnc.HardwareBufferPreview;
@@ -3980,13 +3978,16 @@ public partial class SkiaCamera : SkiaControl
     {
         if (NativeControl != null && !FrameAquired)
         {
+            // decided once per frame: the source and the effects applied to it always agree
+            _previewSourceIsRecorder = IsPreviewFromRecordingFrames();
+
             //acquire latest image from camera
             var image = AquireFrameFromNative();
             if (image != null)
             {
                 FrameAquired = true;
 
-                var fromEncoder = UseRecordingFramesForPreview && (IsRecording || IsPreRecording);
+                var fromEncoder = _previewSourceIsRecorder;
                 if (fromEncoder != _previewFrameFromEncoder)
                 {
                     _previewFrameFromEncoder = fromEncoder;
@@ -4008,7 +4009,7 @@ public partial class SkiaCamera : SkiaControl
                 // Recording paths fire their own hook earlier (before ProcessFrame overlays) in
                 // CaptureFrameCore (Apple), ProcessGpuFrameOnThread (Android GPU), and
                 // PreviewCaptureSuccess (Windows) — so we skip here to avoid double-firing.
-                if (!(UseRecordingFramesForPreview && (IsRecording || IsPreRecording)))
+                if (!_previewSourceIsRecorder)
                 {
                     // GetPreviewImage returns an already-rotated SKImage, so the caller has
                     // no further rotation to apply — rotation hint is 0 per the new contract.
@@ -4043,7 +4044,26 @@ public partial class SkiaCamera : SkiaControl
     private bool ShouldApplyPreviewEffects()
     {
         return UseRealtimeVideoProcessing
-               && !(UseRecordingFramesForPreview && (IsRecording || IsPreRecording));
+               && !_previewSourceIsRecorder;
+    }
+
+    /// <summary>
+    /// True when the preview shows the recorder's composed frames (effects and overlay already in them).
+    /// Android: right after recording starts the camera preview keeps showing until the recorder's first frame,
+    /// and those frames get the preview effects as before recording.
+    /// </summary>
+    private bool _previewSourceIsRecorder;
+
+    private bool IsPreviewFromRecordingFrames()
+    {
+        if (!(UseRecordingFramesForPreview && (IsRecording || IsPreRecording)))
+            return false;
+#if ANDROID
+        if (_captureVideoEncoder is AndroidCaptureVideoEncoder droidEnc && !droidEnc.HasDeliveredPreview
+            && NativeControl is NativeCamera { IsGlPreviewRunning: true })
+            return false;
+#endif
+        return true;
     }
 
     private bool ShouldDrawPreviewDiagnostics()

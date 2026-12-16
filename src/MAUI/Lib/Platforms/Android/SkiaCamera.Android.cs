@@ -51,6 +51,92 @@ public partial class SkiaCamera
     /// Android implementation: Pre-allocates the shared buffer for pre-recording.
     /// Called once when EnablePreRecording is set to true.
     /// </summary>
+    AndroidCaptureVideoEncoder _warmEncoder;
+    Task _warmTask;
+    (int Width, int Height, int Fps, int Rotation) _warmKey;
+    bool _warmAudio;
+
+    /// <summary>
+    /// The encoder size and frame rate a recording started now would use (same rules as the recording start).
+    /// </summary>
+    (int Width, int Height, int Fps) GetRecorderFormat()
+    {
+        var currentFormat = NativeControl?.GetCurrentVideoFormat();
+        var rawWidth = currentFormat?.Width > 0 ? currentFormat.Width : (int)(PreviewSize.Width > 0 ? PreviewSize.Width : 1280);
+        var rawHeight = currentFormat?.Height > 0 ? currentFormat.Height : (int)(PreviewSize.Height > 0 ? PreviewSize.Height : 720);
+        var fps = currentFormat?.FrameRate > 0 ? currentFormat.FrameRate : 30;
+        var (width, height) = GetRotationCorrectedDimensions(rawWidth, rawHeight);
+        return (width, height, fps);
+    }
+
+    /// <summary>
+    /// While the camera is idle in video mode, prepares a recorder (codec, its GL context, warm-up) so pressing
+    /// record only starts it: the clip begins at the press instead of half a second later.
+    /// </summary>
+    void WarmUpRecorderIfIdle()
+    {
+        if (_warmEncoder != null && (CaptureMode != CaptureModeType.Video || State != HardwareState.On))
+        {
+            DropWarmRecorder();
+            return;
+        }
+
+        if (_warmTask != null || IsRecording || IsPreRecording || IsBusy || EnablePreRecording
+            || CaptureMode != CaptureModeType.Video || !UseRealtimeVideoProcessing || ProcessFrame == null
+            || State != HardwareState.On || DeviceInfo.Current.DeviceType == DeviceType.Virtual
+            || !GpuCameraFrameProvider.IsSupported())
+            return;
+
+        var rotation = DeviceRotation;
+        var (width, height, fps) = GetRecorderFormat();
+        var encoder = new AndroidCaptureVideoEncoder(GetExistingGRContext()) { ParentCamera = this, IsPreRecordingMode = false };
+        _warmEncoder = encoder;
+        _warmKey = (width, height, fps, rotation);
+        var ctx = Android.App.Application.Context;
+        var dir = ctx.GetExternalFilesDir(Android.OS.Environment.DirectoryMovies)?.AbsolutePath ?? ctx.FilesDir?.AbsolutePath ?? ".";
+        _warmTask = Task.Run(async () =>
+        {
+            var audio = EnableAudioRecording
+                        && await Permissions.CheckStatusAsync<Permissions.Microphone>() == PermissionStatus.Granted;
+            _warmAudio = audio;
+            await encoder.InitializeAsync(Path.Combine(dir, "CaptureVideo_warm.mp4"), width, height, fps, audio, rotation);
+        });
+    }
+
+    /// <summary>
+    /// The prepared recorder when it is ready and matches the recording about to start, else null (and it is dropped).
+    /// </summary>
+    AndroidCaptureVideoEncoder TakeWarmRecorder(int width, int height, int fps, int rotation)
+    {
+        var encoder = _warmEncoder;
+        var ready = _warmTask is { IsCompletedSuccessfully: true }
+                    && _warmKey == (width, height, fps, rotation)
+                    && _warmAudio == EnableAudioRecording;
+        if (ready && encoder != null)
+        {
+            _warmEncoder = null;
+            _warmTask = null;
+            return encoder;
+        }
+        DropWarmRecorder();
+        return null;
+    }
+
+    void DropWarmRecorder()
+    {
+        var encoder = _warmEncoder;
+        var task = _warmTask;
+        _warmEncoder = null;
+        _warmTask = null;
+        if (encoder == null)
+            return;
+        Task.Run(async () =>
+        {
+            try { if (task != null) await task; } catch { }
+            try { encoder.Dispose(); } catch { }
+        });
+    }
+
     partial void EnsurePreRecordingBufferPreAllocated()
     {
         if (_sharedPreRecordingBuffer != null && _sharedPreRecordingBuffer.MaxDuration != PreRecordDuration)
@@ -1202,8 +1288,6 @@ public partial class SkiaCamera
         if (IsBusy)
             return;
 
-        // Stop preview audio - recording will take over with its own audio capture
-        StopPreviewAudioCapture();
 
         // Reset the recording clock immediately — before anything async can yield the thread.
         // Any frame callback that fires after this point (from a new or lingering GPU session)
@@ -1213,8 +1297,11 @@ public partial class SkiaCamera
             _prevEncBridge.CaptureStartAbsoluteNs = 0; // invalidate old encoder's clock
         _capturePtsBaseTime = null;
 
-        // Create Android encoder (GPU path via MediaCodec Surface + EGL + Skia GL)
-        var newEncoder = new AndroidCaptureVideoEncoder(GetExistingGRContext());
+        // Create Android encoder (GPU path via MediaCodec Surface + EGL + Skia GL),
+        // or take the one prepared while the camera was idle in video mode
+        var (warmWidth, warmHeight, warmFps) = GetRecorderFormat();
+        var warmEncoder = !IsPreRecording ? TakeWarmRecorder(warmWidth, warmHeight, warmFps, RecordingLockedRotation) : null;
+        var newEncoder = warmEncoder ?? new AndroidCaptureVideoEncoder(GetExistingGRContext());
         _captureVideoEncoder = newEncoder;
 
         // Set parent reference and pre-recording mode
@@ -1287,7 +1374,11 @@ public partial class SkiaCamera
 
         // Pass locked rotation to encoder for proper video orientation metadata (Android-specific)
         var audioEnabled = EnableAudioRecording;
-        if (audioEnabled)
+        if (warmEncoder != null)
+        {
+            audioEnabled = _warmAudio; // checked when it was prepared, without asking
+        }
+        else if (audioEnabled)
         {
             audioEnabled = await EnsureMicrophonePermissionAsync();
             if (!audioEnabled)
@@ -1297,9 +1388,13 @@ public partial class SkiaCamera
         }
 
         bool useGpuCameraPath = false;
+        bool cameraSwitchedEarly = false;
         if (_captureVideoEncoder is DrawnUi.Camera.AndroidCaptureVideoEncoder androidEncoder)
         {
-            await androidEncoder.InitializeAsync(outputPath, width, height, fps, audioEnabled, RecordingLockedRotation);
+            if (warmEncoder != null)
+                androidEncoder.OverrideOutputPath(outputPath);
+            else
+                await androidEncoder.InitializeAsync(outputPath, width, height, fps, audioEnabled, RecordingLockedRotation);
             SetRealtimeRecordingFormat(width, height, fps, RecordingLockedRotation);
 
             // Apply codec selection if set
@@ -1327,6 +1422,29 @@ public partial class SkiaCamera
                 if (useGpuCameraPath)
                 {
                     Debug.WriteLine($"[StartRealtimeVideoProcessing] GPU camera path ENABLED (camera={rawWidth}x{rawHeight})");
+
+                    // standby surface: switch the camera to the recorder now, its first frame takes ~0.3 s to arrive,
+                    // the rest of the start runs meanwhile
+                    if (standbyCam != null && standbyCam.StandbyVideoSurface != null && androidEncoder.GpuFrameProvider != null)
+                    {
+                        var earlySurface = androidEncoder.GpuFrameProvider.GetCameraOutputSurface();
+                        if (earlySurface == standbyCam.StandbyVideoSurface)
+                        {
+                            if (standbyCam.IsGlPreviewRunning)
+                            {
+                                EventHandler handover = null;
+                                handover = (s, e) =>
+                                {
+                                    androidEncoder.PreviewAvailable -= handover;
+                                    Task.Run(standbyCam.CompleteGpuRecordingHandover);
+                                };
+                                androidEncoder.PreviewAvailable += handover;
+                            }
+                            androidEncoder.GpuFrameProvider.Start();
+                            standbyCam.CreateGpuCameraSession(earlySurface, fps);
+                            cameraSwitchedEarly = true;
+                        }
+                    }
                 }
                 else
                 {
@@ -1343,6 +1461,10 @@ public partial class SkiaCamera
             await _captureVideoEncoder.InitializeAsync(outputPath, width, height, fps, audioEnabled);
             SetRealtimeRecordingFormat(width, height, fps);
         }
+
+        // Stop preview audio - recording takes over with its own audio capture
+        // (after the camera switched to the recorder: this takes ~60 ms)
+        StopPreviewAudioCapture();
 
         if (audioEnabled)
         {
@@ -1441,13 +1563,17 @@ public partial class SkiaCamera
                 var gpuSurface = gpuEncoder.GpuFrameProvider.GetCameraOutputSurface();
                 if (gpuSurface != null)
                 {
+                    // camera already switched to the recorder right after its GPU path was ready
+                    if (!cameraSwitchedEarly)
+                    {
                     // Start the GPU frame provider
                     gpuEncoder.GpuFrameProvider.Start();
 
                     // Create camera session with GPU surface and target FPS
                     androidCam.CreateGpuCameraSession(gpuSurface, fps);
+                    }
 
-                    if (androidCam.IsGlPreviewRunning)
+                    if (!cameraSwitchedEarly && androidCam.IsGlPreviewRunning)
                     {
                         // standby surface: camera preview stays on screen until the recording's first preview frame
                         EventHandler handover = null;

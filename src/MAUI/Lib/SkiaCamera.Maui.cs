@@ -2316,6 +2316,9 @@ public partial class SkiaCamera : SkiaControl
     public override void OnWillDisposeWithChildren()
     {
         OnWillDisposeWhileRecording();
+#if ANDROID
+        DropWarmRecorder();
+#endif
 
         base.OnWillDisposeWithChildren();
 
@@ -3986,6 +3989,9 @@ public partial class SkiaCamera : SkiaControl
             if (image != null)
             {
                 FrameAquired = true;
+#if ANDROID
+                WarmUpRecorderIfIdle();
+#endif
 
                 var fromEncoder = _previewSourceIsRecorder;
                 if (fromEncoder != _previewFrameFromEncoder)
@@ -4841,6 +4847,9 @@ public partial class SkiaCamera : SkiaControl
             return;
 
         System.Diagnostics.Debug.WriteLine($"[CAMERA] Stopping {Uid} {Tag}");
+#if ANDROID
+        DropWarmRecorder();
+#endif
 
         //_ = StopVideoRecording(true);
 

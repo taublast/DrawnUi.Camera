@@ -2950,7 +2950,21 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
 
     private string _SavedFilename;
 
-    public Action<CapturedImage> PreviewCaptureSuccess { get; set; }
+    /// <summary>
+    /// Receives every preview frame while recording without the GPU camera path; while set, the GPU preview reads
+    /// its frames back as images so this callback gets them.
+    /// </summary>
+    public Action<CapturedImage> PreviewCaptureSuccess
+    {
+        get => _previewCaptureSuccess;
+        set
+        {
+            _previewCaptureSuccess = value;
+            if (_glPreviewRenderer != null)
+                _glPreviewRenderer.NeedsFrameImages = value != null;
+        }
+    }
+    private Action<CapturedImage> _previewCaptureSuccess;
 
     public Action<CapturedImage> StillImageCaptureSuccess { get; set; }
 

@@ -1008,6 +1008,14 @@ public partial class SkiaCamera
                 _droidEncPrev.DisposeGpuCameraPath();
             }
 
+            // recording no longer takes preview frames: the GPU preview goes back to hardware buffers
+            if (NativeControl is NativeCamera previewCam)
+                previewCam.PreviewCaptureSuccess = null;
+
+            // a frame still drawing into the encoder (slow on the emulator's CPU path) finishes before the encoder stops
+            for (int i = 0; i < 300 && System.Threading.Volatile.Read(ref _androidFrameGate) != 0; i++)
+                await Task.Delay(10);
+
             // Revert to normal preview session if GPU path was active
             if (NativeControl is NativeCamera camForGpuCleanup)
             {
@@ -1198,6 +1206,14 @@ public partial class SkiaCamera
                 // Stop GPU camera path if active
                 _droidEncPrev.DisposeGpuCameraPath();
             }
+
+            // recording no longer takes preview frames: the GPU preview goes back to hardware buffers
+            if (NativeControl is NativeCamera previewCam)
+                previewCam.PreviewCaptureSuccess = null;
+
+            // a frame still drawing into the encoder (slow on the emulator's CPU path) finishes before the encoder stops
+            for (int i = 0; i < 300 && System.Threading.Volatile.Read(ref _androidFrameGate) != 0; i++)
+                await Task.Delay(10);
 
             // Revert to normal preview session if GPU path was active
             if (NativeControl is NativeCamera camForGpuCleanup)

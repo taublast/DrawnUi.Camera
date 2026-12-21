@@ -1,4 +1,4 @@
-#if ANDROID
+﻿#if ANDROID
 using Android.Opengl;
 using Android.Views;
 using Java.Nio;
@@ -89,6 +89,12 @@ namespace DrawnUi.Camera
         /// <see cref="AhbPreview.Disabled"/> turns true when the canvas can't: then frames are read back as before.
         /// </summary>
         internal AhbPreview HardwareBuffers { get; private set; }
+
+        /// <summary>
+        /// True while a consumer needs every frame as an image (recording fed from preview frames, when the encoder
+        /// has no GPU path): frames are then read back instead of going to <see cref="HardwareBuffers"/>.
+        /// </summary>
+        internal volatile bool NeedsFrameImages;
 
         /// <summary>
         /// Fired on the GL thread when a frame is ready in <see cref="HardwareBuffers"/>.
@@ -505,7 +511,7 @@ namespace DrawnUi.Camera
             // the canvas samples the frame from a hardware buffer when it can: no readback
             var buffers = HardwareBuffers;
             int buffer = -1;
-            if (buffers != null && !buffers.Disabled)
+            if (buffers != null && !buffers.Disabled && !NeedsFrameImages)
             {
                 buffer = buffers.BeginWrite();
                 if (buffer < 0)

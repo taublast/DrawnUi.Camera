@@ -1629,6 +1629,12 @@ public partial class SkiaCamera
 
                     };
 
+                    // The camera may already be streaming to this surface (switched early above) and a frame that arrived
+                    // before this callback was attached is never signaled: unconsumed, it keeps the camera from queuing the
+                    // next one and the clip gets no frame at all. One signal now latches whatever is already there.
+                    if (cameraSwitchedEarly && _captureVideoEncoder is AndroidCaptureVideoEncoder earlyEnc)
+                        earlyEnc.SignalGpuFrame(GetCurrentCaptureSegmentTime(), ProcessFrame, VideoDiagnosticsOn, DrawDiagnostics);
+
                     // Subscribe to GPU frame processed event for FPS tracking
                     // This fires on the background encoding thread after each frame is successfully processed
                     gpuEncoder.OnGpuFrameProcessed += () =>

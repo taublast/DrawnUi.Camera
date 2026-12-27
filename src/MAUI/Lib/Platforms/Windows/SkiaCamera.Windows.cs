@@ -1722,23 +1722,27 @@ public partial class SkiaCamera : SkiaControl
 
     private IAudioCapture _audioOnlyCapture;
 
-    private partial Task SetRecordingPausedPlatform(bool paused)
+    private async partial Task SetRecordingPausedPlatform(bool paused)
     {
+        // pressed while the recording is still starting: its encoder can take the pause only once it runs
+        var pressed = DateTime.Now;
+        await _realtimeStart;
+        if (!IsRecording)
+            return;
+
         if (_captureVideoEncoder is WindowsCaptureVideoEncoder encoder)
         {
             // the time base of the recording frames and of the audio: elapsed since the capture start
-            var now = DateTime.Now - _captureVideoStartTime;
+            var time = pressed - _captureVideoStartTime;
             if (paused)
-                encoder.Pause(now);
+                encoder.Pause(time);
             else
-                encoder.Resume(now);
-            return Task.CompletedTask;
+                encoder.Resume(time);
         }
-
-        if (NativeControl is NativeCamera native)
-            return native.SetRecordingPausedAsync(paused);
-
-        return Task.CompletedTask;
+        else if (NativeControl is NativeCamera native)
+        {
+            await native.SetRecordingPausedAsync(paused);
+        }
     }
 
     private partial void CreateAudioOnlyEncoder(out IAudioOnlyEncoder encoder)

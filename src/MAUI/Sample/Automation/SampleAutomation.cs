@@ -17,7 +17,8 @@ namespace CameraTests;
 /// then exits with code 0 on success.
 /// <code>
 /// --auto-run record|preview|restart-test|photo|dispose-test|mock|stop-test
-/// --stop-after 0,200,1500       stop-test: milliseconds from calling StartVideoRecording to calling StopVideoRecording
+/// --stop-after 0,200,1500       stop-test: milliseconds from calling StartVideoRecording to calling StopVideoRecording;
+///                                6000/2000/3000 pauses after 2000 ms for 3000 ms, which come on top of the 6000
 /// --dispose-during start|recording  dispose-test: when the camera control is disposed
 /// --capture video|still          capture mode (record: video)
 /// --video-format 1280x720@30     one of the camera's video formats, or --video-quality low|standard|high|ultra
@@ -581,7 +582,7 @@ public static class SampleAutomation
     /// </summary>
     static async Task<int> StopTest(AppCamera cam, string outDir, StringBuilder result)
     {
-        var delays = (Arg("--stop-after") ?? "0,50,200,500,1000,1500").Split(',').Select(int.Parse).ToArray();
+        var delays = (Arg("--stop-after") ?? "0,50,200,500,1000,1500").Split(',').Select(x => x.Split('/').Select(int.Parse).ToArray()).ToArray();
         var repeat = int.Parse(Arg("--repeat") ?? "1");
         var pre = double.Parse(Arg("--pre-record") ?? "0", CultureInfo.InvariantCulture);
         var abort = (Arg("--stop") ?? "stop").Equals("abort", StringComparison.OrdinalIgnoreCase);
@@ -595,8 +596,9 @@ public static class SampleAutomation
 
         for (var round = 0; round < repeat; round++)
         {
-            foreach (var delay in delays)
+            foreach (var plan in delays)
             {
+                var delay = plan[0];
                 var videos = new List<CapturedVideo>();
                 var errors = new List<Exception>();
                 EventHandler<CapturedVideo> onSuccess = (_, video) => videos.Add(video);
@@ -629,7 +631,20 @@ public static class SampleAutomation
                         startMs = t.ElapsedMilliseconds;
                     }
                 });
-                await Task.Delay(delay);
+                if (plan.Length == 3)
+                {
+                    await Task.Delay(plan[1]);
+                    await cam.PauseVideoRecording();
+                    var paused = cam.IsRecordingPaused;
+                    await Task.Delay(plan[2]);
+                    await cam.ResumeVideoRecording();
+                    Log($"PAUSE after {plan[1]} ms for {plan[2]} ms: paused={paused} resumed={!cam.IsRecordingPaused}");
+                    await Task.Delay(delay - plan[1]);
+                }
+                else
+                {
+                    await Task.Delay(delay);
+                }
                 while (!cam.IsRecording && !start.IsCompleted)
                     await Task.Delay(1); // a user can only press stop once the app shows a recording
                 var extraSound = soundSeconds - t.Elapsed.TotalSeconds;

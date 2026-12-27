@@ -43,8 +43,14 @@ public class WindowsCaptureVideoEncoder : ICaptureVideoEncoder
     private long _totalFrameCount; // Track total frames processed
     private CircularAudioBuffer _audioBuffer;
     private Guid _selectedAudioCodecGuid = Guid.Empty;
+    private volatile bool _hasAudio;
 
     public bool SupportsAudio => true;
+
+    /// <summary>
+    /// False when nothing reached the file: stopped before the first frame (audio-only: before the first sound).
+    /// </summary>
+    internal bool HasContent => AudioOnly ? _hasAudio : EncodedFrameCount > 0;
 
     /// <summary>
     /// Returns true if audio encoding was successfully initialized.
@@ -75,6 +81,7 @@ public class WindowsCaptureVideoEncoder : ICaptureVideoEncoder
         try
         {
             WriteAudioSampleSync(sample.Data, sample.TimestampNs);
+            _hasAudio = true;
         }
         catch (Exception ex)
         {
@@ -283,7 +290,7 @@ public class WindowsCaptureVideoEncoder : ICaptureVideoEncoder
     }
 
     /// <summary>Wall time spent paused in this recording, the current pause included.</summary>
-    private TimeSpan PausedSoFar
+    internal TimeSpan PausedSoFar
     {
         get
         {

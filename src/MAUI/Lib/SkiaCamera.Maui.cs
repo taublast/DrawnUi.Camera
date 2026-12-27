@@ -1630,7 +1630,7 @@ public partial class SkiaCamera : SkiaControl
 #if ONPLATFORM
             try
             {
-#if IOS || MACCATALYST
+#if IOS || MACCATALYST || WINDOWS
                 // a stop tapped while the recording is still starting (on workers) waits for its encoder
                 await WaitForRealtimeStart();
 #endif

@@ -106,6 +106,7 @@ public partial class SkiaCamera : SkiaControl
     /// </summary>
     partial void OnWillDisposeWhileRecording()
     {
+        _disposeRequested = true;
         if (!IsRecording && !IsPreRecording)
             return;
         try
@@ -118,6 +119,8 @@ public partial class SkiaCamera : SkiaControl
             Super.Log($"[SkiaCamera] finishing the recording before dispose failed: {e.Message}");
         }
     }
+
+    private volatile bool _disposeRequested; // set before the dispose closes the recording: a start in progress ends itself
 
     private async Task FinishRecordingForDisposeAsync()
     {
@@ -1196,7 +1199,7 @@ public partial class SkiaCamera : SkiaControl
         SetSourceFrameDimensions(width, height);
 
         // CRITICAL: Initialize AudioGraph FIRST to get actual audio format for encoder configuration
-        if (EnableAudioRecording)
+        if (EnableAudioRecording && !_disposeRequested)
         {
             // Use AudioGraph for real-time mode (frame-by-frame control)
             _audioCapture = new AudioGraphCapture();
@@ -1248,6 +1251,15 @@ public partial class SkiaCamera : SkiaControl
                 Debug.WriteLine($"[StartRealtimeVideoProcessing] AudioGraph capture failed to start - proceeding without audio");
                 await StopRecordingAudioCaptureAsync();
             }
+        }
+
+        if (_disposeRequested)
+        {
+            // the camera was disposed meanwhile: what this start opened after that is closed here, nobody else will
+            await StopRecordingAudioCaptureAsync();
+            Interlocked.Exchange(ref _captureVideoEncoder, null)?.Dispose();
+            StopGpuRecordingIfIdle();
+            return;
         }
 
         await _captureVideoEncoder.InitializeAsync(outputPath, width, height, fps, EnableAudioRecording && _audioCapture != null);

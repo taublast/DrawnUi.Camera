@@ -98,6 +98,12 @@ namespace DrawnUi.Camera.Platforms.Windows
 
                 lock (_lock)
                 {
+                    if (_disposed)
+                    {
+                        result.Graph.Dispose(); // disposed while starting: Dispose had nothing to close yet
+                        return false;
+                    }
+
                     _audioGraph = result.Graph;
 
                     // Update with actual AudioGraph settings (may differ from requested)
@@ -170,6 +176,12 @@ namespace DrawnUi.Camera.Platforms.Windows
 
                 lock (_lock)
                 {
+                    if (_disposed)
+                    {
+                        inputResult.DeviceInputNode.Dispose(); // Dispose closed the graph, not this node
+                        return false;
+                    }
+
                     _deviceInputNode = inputResult.DeviceInputNode;
 
                     // Create frame output node - this gives us frame-by-frame access
@@ -370,10 +382,13 @@ namespace DrawnUi.Camera.Platforms.Windows
 
         public void Dispose()
         {
-            if (_disposed)
-                return;
+            lock (_lock)
+            {
+                if (_disposed)
+                    return;
 
-            _disposed = true;
+                _disposed = true; // a start in progress sees it and opens nothing more
+            }
 
             try
             {

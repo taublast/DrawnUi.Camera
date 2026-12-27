@@ -1067,13 +1067,15 @@ public static class SampleAutomation
 
     /// <summary>
     /// Disposes the camera control while a start runs (--dispose-during start: a capture-mode restart, then the dispose
-    /// after a random 0-300 ms) or 2 s into a recording (--dispose-during recording). Passes when the process survives,
-    /// no error is raised and the camera device is free afterwards (it can be opened exclusively).
+    /// after a random 0-300 ms), 2 s into a recording (--dispose-during recording) or while a recording starts
+    /// (--dispose-during recording-start, --dispose-after N ms). Passes when the process survives, no error is raised, the
+    /// camera device is free afterwards (it can be opened exclusively) and no microphone session of this process is still running.
     /// </summary>
     static async Task<int> DisposeTest(AppCamera cam, StringBuilder result)
     {
         var during = Arg("--dispose-during") ?? "start";
         var errors = 0;
+        Task start = Task.CompletedTask;
         cam.OnError += (_, _) => Interlocked.Increment(ref errors);
         var deviceIds = (await MainThread.InvokeOnMainThreadAsync(() => cam.GetAvailableCamerasAsync()))?.Select(c => c.Id).ToList() ?? [];
         if (during == "recording")
@@ -1081,6 +1083,15 @@ public static class SampleAutomation
             await Task.Run(() => cam.StartVideoRecording());
             Log($"recording, IsRecording={cam.IsRecording}");
             await Task.Delay(2000);
+            Log($"microphone used while recording: {MicrophoneSessions.Running()}");
+        }
+        else if (during == "recording-start")
+        {
+            start = Task.Run(() => cam.StartVideoRecording());
+            while (!cam.IsRecording && !start.IsCompleted)
+                await Task.Delay(1);
+            await Task.Delay(int.Parse(Arg("--dispose-after") ?? "0"));
+            Log($"start returned before the dispose: {start.IsCompleted}");
         }
         else
         {
@@ -1094,6 +1105,8 @@ public static class SampleAutomation
             cam.Dispose();
         });
         await Task.Delay(3000);
+        Log($"start: {start.Status} {start.Exception?.InnerException?.GetType().Name}");
+        var microphones = MicrophoneSessions.Running();
 
         // every camera must be free: an exclusive open succeeds only when nobody holds the device
         var free = deviceIds.Count > 0 ? "yes" : "no:no camera listed";
@@ -1123,8 +1136,8 @@ public static class SampleAutomation
             File.Move(file, target, true);
             Log($"recording file left by the dispose: {target} ({new FileInfo(target).Length} bytes)");
         }
-        result.Append($" mode=dispose-test during={during} errors={errors} deviceFree={free} files={leftovers.Count}");
-        return errors == 0 && free == "yes" ? 0 : 1;
+        result.Append($" mode=dispose-test during={during} errors={errors} deviceFree={free} microphoneSessions={microphones} files={leftovers.Count}");
+        return errors == 0 && free == "yes" && microphones == 0 ? 0 : 1;
     }
 
     /// <summary>

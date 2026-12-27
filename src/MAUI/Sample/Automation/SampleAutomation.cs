@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 #if WINDOWS
 using System.Diagnostics;
 using System.Globalization;
@@ -659,7 +660,15 @@ public static class SampleAutomation
                         stopMs = t.ElapsedMilliseconds;
                     }
                 });
-                var ended = await Task.WhenAny(Task.WhenAll(start, stop).ContinueWith(_ => { }), Task.Delay(20000));
+                var both = Task.WhenAll(start, stop).ContinueWith(_ => { });
+                if (await Task.WhenAny(both, Task.Delay(20000)) != both)
+                {
+                    // what every thread waits for, taken while it still waits; then see whether the stop ends after all
+                    Log($"STILL STOPPING after 20 s, dump: {WriteDump(Path.Combine(outDir, $"stop-{delay}-{DateTime.Now:HHmmss}.dmp"))}");
+                    await Task.WhenAny(both, Task.Delay(60000));
+                    Log($"late end: returned={both.IsCompleted} after {t.ElapsedMilliseconds} ms");
+                    return Fail("the stop took more than 20 s");
+                }
                 await Task.Delay(500);
                 cam.RecordingSuccess -= onSuccess;
                 cam.RecordingFailed -= onFailed;
@@ -700,6 +709,20 @@ public static class SampleAutomation
             return 1;
         }
     }
+
+    /// <summary>
+    /// A dump of this process with all thread stacks and the managed heap. It contains camera pictures and sound: keep it local.
+    /// </summary>
+    static string WriteDump(string path)
+    {
+        using var file = File.Create(path);
+        using var process = Process.GetCurrentProcess();
+        const int threadInfoAndHeap = 0x1000 | 0x20 | 0x4 | 0x200; // MINIDUMP_TYPE: thread info, unloaded modules, handles, private memory
+        return MiniDumpWriteDump(process.Handle, process.Id, file.SafeFileHandle, threadInfoAndHeap, 0, 0, 0) ? path : "failed";
+    }
+
+    [DllImport("dbghelp.dll", SetLastError = true)]
+    static extern bool MiniDumpWriteDump(nint process, int processId, Microsoft.Win32.SafeHandles.SafeFileHandle file, int type, nint exception, nint user, nint callback);
 
     static async Task<int> Preview(AppCamera cam, StringBuilder result)
     {

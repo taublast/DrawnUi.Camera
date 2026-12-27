@@ -644,32 +644,40 @@ public class WindowsCaptureVideoEncoder : ICaptureVideoEncoder
     public IDisposable BeginFrame(TimeSpan timestamp, out SKCanvas canvas, out SKImageInfo info)
     {
         _frameGate.Wait();
-        lock (_frameLock)
+        try
         {
-            _pendingTimestamp = timestamp;
-
-            if (_gpu != null)
+            lock (_frameLock)
             {
-                canvas = _isRecording ? _gpu.BeginFrame(_width, _height) : null;
-                info = new SKImageInfo(_width, _height, SKColorType.Bgra8888, SKAlphaType.Premul);
+                _pendingTimestamp = timestamp;
+
+                if (_gpu != null)
+                {
+                    canvas = _isRecording ? _gpu.BeginFrame(_width, _height) : null;
+                    info = new SKImageInfo(_width, _height, SKColorType.Bgra8888, SKAlphaType.Premul);
+                    return new FrameScope(_frameGate);
+                }
+
+                EnsureGpuSurfaceLocked();
+
+                if (_gpuSurface != null)
+                {
+                    canvas = _gpuSurface.Canvas;
+                    canvas.Clear(SKColors.Transparent);
+                }
+                else
+                {
+                    canvas = null;
+                }
+
+                info = _gpuInfo;
+
                 return new FrameScope(_frameGate);
             }
-
-            EnsureGpuSurfaceLocked();
-
-            if (_gpuSurface != null)
-            {
-                canvas = _gpuSurface.Canvas;
-                canvas.Clear(SKColors.Transparent);
-            }
-            else
-            {
-                canvas = null;
-            }
-
-            info = _gpuInfo;
-
-            return new FrameScope(_frameGate);
+        }
+        catch
+        {
+            _frameGate.Release(); // no scope to do it: the next frame and the stop would wait forever
+            throw;
         }
     }
 

@@ -994,6 +994,15 @@ public partial class SkiaCamera
             {
                 Debug.WriteLine($"[SkiaCamera] Audio init error: {ex}");
             }
+
+            if (live)
+            {
+                lock (_startAudioLock)
+                {
+                    if (!_startAudioWriterReady)
+                        _startAudio = null; // no sound file: do not keep the sound of a whole clip in memory
+                }
+            }
         }
     }
 

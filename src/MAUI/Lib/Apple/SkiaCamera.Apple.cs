@@ -656,6 +656,10 @@ public partial class SkiaCamera
                     _diagSubmitSw.Stop();
                     _diagLastSubmitMs = _diagSubmitSw.Elapsed.TotalMilliseconds;
                     System.Threading.Interlocked.Increment(ref _diagSubmittedFrames);
+                    if (++_probeFrames <= 3)
+                        Probe($"frame{_probeFrames}");
+                    if (_probeFrames == 30)
+                        lock (_probeLine) Console.WriteLine($"[RecStart] {_diagEncWidth}x{_diagEncHeight}@{_targetFps} mode={AudioMode} {_probeLine}");
                     CalculateRecordingFps();
 
                     // Track monotonic time of last pre-rec frame (same clock as audio timestamps)
@@ -708,6 +712,8 @@ public partial class SkiaCamera
 
     private void OnAudioSampleAvailable(object sender, AudioSample sample)
     {
+        if (++_probeAudio <= 3)
+            Probe($"sound{_probeAudio}({sample.Data.Length / 2 / Math.Max(1, sample.Channels) * 1000 / Math.Max(1, sample.SampleRate)}ms)");
         var useSample = OnAudioSampleAvailable(sample);
 
         WriteAudioSample(useSample);
@@ -733,6 +739,17 @@ public partial class SkiaCamera
     /// <summary>The recording start in progress: a stop or abort that comes meanwhile waits for it.</summary>
     private Task _realtimeStart = Task.CompletedTask;
 
+    // TEMP probe: where the time between the press and the first saved frame goes
+    private readonly System.Diagnostics.Stopwatch _probe = new();
+    private readonly System.Text.StringBuilder _probeLine = new();
+    private int _probeFrames, _probeAudio, _probeDropped;
+
+    private void Probe(string step)
+    {
+        lock (_probeLine)
+            _probeLine.Append(step).Append('=').Append(_probe.ElapsedMilliseconds).Append(' ');
+    }
+
     private Task<ICaptureVideoEncoder> StartRealtimeVideoProcessing(bool preserveCurrentEncoder = false)
     {
         var start = StartRealtimeVideoProcessingCore(preserveCurrentEncoder);
@@ -757,13 +774,16 @@ public partial class SkiaCamera
     {
         lock (_audioPauseLock)
             _audioPauses.Clear(); // a new recording starts unpaused
+        Probe("flagSet");
 
         // Stop preview audio - recording will take over with its own audio capture
         StopPreviewAudioCapture();
+        Probe("previewMicStopped");
 
         // Pre-warm shared Metal context (compiles shaders) on first call.
         // Subsequent encoders reuse it — no shader compilation at transition time.
         EnsureSharedMetalContextPreWarmed();
+        Probe("metal");
 
         // 1. Create Apple encoder using VideoToolbox for hardware H.264 encoding
         // Note: We create and configure the NEW encoder first, before touching the old one
@@ -827,6 +847,7 @@ public partial class SkiaCamera
                     if (await Task.Run(() => StartLiveAudioWriter(sampleRate, channels)))
                     {
                         Debug.WriteLine("[StartRealtimeVideoProcessing] Started STREAMING audio writer for live recording (OOM-safe)");
+                        Probe("soundWriter");
                     }
                     else
                     {
@@ -845,6 +866,7 @@ public partial class SkiaCamera
                     var bitDepth = AudioBitDepth;
                     await Task.Run(() => audioCapture.StartAsync(sampleRate, channels, bitDepth, deviceIndex));
                     Debug.WriteLine("[StartRealtimeVideoProcessing] Audio capture started");
+                    Probe("mic");
                 }
                 else if (_audioCapture?.IsCapturing == true)
                 {
@@ -939,7 +961,9 @@ public partial class SkiaCamera
         // Initialize the NEW encoder
         bool withAudio = EnableAudioRecording;
         var lockedRotation = RecordingLockedRotation;
+        Probe("beforeEncoder");
         await Task.Run(() => appleEncoder.InitializeAsync(outputPath, width, height, fps, withAudio, lockedRotation));
+        Probe("encoderInit");
         SetRealtimeRecordingFormat((int)width, (int)height, (int)fps, RecordingLockedRotation);
 
         // ✅ CRITICAL: If transitioning from pre-recording to live, set the duration offset BEFORE StartAsync
@@ -980,6 +1004,7 @@ public partial class SkiaCamera
         if (!IsPreRecording)
         {
             await Task.Run(() => appleEncoder.StartAsync());
+            Probe("encoderStart");
             Debug.WriteLine($"[StartRealtimeVideoProcessing] StartAsync called for live/normal recording");
         }
         else
@@ -3038,6 +3063,10 @@ public partial class SkiaCamera
             else if (!IsRecording)
             {
                 Debug.WriteLine("[StartVideoRecording] Starting normal recording (no pre-recording)");
+                lock (_probeLine) _probeLine.Clear();
+                _probeFrames = _probeAudio = _probeDropped = 0;
+                _probe.Restart();
+                Probe($"previewMic:{_previewAudioCapture?.IsCapturing}");
                 SetIsRecordingVideo(true);
 
                 // Lock the current device rotation for the entire recording session

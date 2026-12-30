@@ -102,6 +102,12 @@ namespace DrawnUi.Camera
         internal event Action HardwareBufferFrameReady;
 
         /// <summary>
+        /// GL thread: a camera frame was skipped because the canvas holds every hardware buffer. Buffers come back only while
+        /// the canvas draws, so it has to be asked for a frame.
+        /// </summary>
+        internal event Action HardwareBuffersBusy;
+
+        /// <summary>
         /// Number of preview frame hits to ignore after ResetPreviewBuffers().
         /// Use this to drain stale native/SurfaceTexture queue contents before delivering preview again.
         /// </summary>
@@ -232,7 +238,7 @@ namespace DrawnUi.Camera
                     {
                         SetupSourceFbo(cameraWidth, cameraHeight);
 
-                        var buffers = new AhbPreview(previewWidth, previewHeight);
+                        var buffers = new AhbPreview(previewWidth, previewHeight, 5);
                         if (buffers.InitGl())
                             HardwareBuffers = buffers;
                     }
@@ -515,7 +521,11 @@ namespace DrawnUi.Camera
             {
                 buffer = buffers.BeginWrite();
                 if (buffer < 0)
-                    return null; // the canvas still holds every buffer: skip this frame
+                {
+                    // the canvas still holds every buffer: skip this frame, the redraw brings them back
+                    HardwareBuffersBusy?.Invoke();
+                    return null;
+                }
             }
 
             GLES30.GlBindFramebuffer(GLES30.GlReadFramebuffer, _sourceFbo);

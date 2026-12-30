@@ -663,6 +663,11 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
         FormsControl.UpdatePreview();
     }
 
+    void OnHardwareBuffersBusy()
+    {
+        FormsControl.UpdatePreview();
+    }
+
     /// <summary>
     /// Canvas render thread: the newest preview frame as an image on the canvas's GRContext, sampled from its hardware
     /// buffer without a copy. Null when there is no new frame, or the preview is read back instead (<see cref="GetPreviewImage"/>).
@@ -1522,6 +1527,7 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
                                 // Wire preview delivery
                                 _glPreviewRenderer.PreviewFrameReady += OnGlPreviewFrameReady;
                                 _glPreviewRenderer.HardwareBufferFrameReady += OnHardwareBufferFrameReady;
+                                _glPreviewRenderer.HardwareBuffersBusy += OnHardwareBuffersBusy;
 
                                 Debug.WriteLine($"[NativeCamera] GPU preview enabled: {PreviewWidth}x{PreviewHeight} -> {gpw}x{gph}");
                             }
@@ -1604,6 +1610,7 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
                     // Wire preview delivery
                     _glPreviewRenderer.PreviewFrameReady += OnGlPreviewFrameReady;
                     _glPreviewRenderer.HardwareBufferFrameReady += OnHardwareBufferFrameReady;
+                    _glPreviewRenderer.HardwareBuffersBusy += OnHardwareBuffersBusy;
 
                     Debug.WriteLine($"[NativeCamera] GPU preview enabled: {PreviewWidth}x{PreviewHeight} -> {gpw}x{gph}");
 

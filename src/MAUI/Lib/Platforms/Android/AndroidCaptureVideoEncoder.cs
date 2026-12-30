@@ -2318,7 +2318,11 @@ namespace DrawnUi.Camera
 
             int index = preview.BeginWrite();
             if (index < 0)
-                return true; // the canvas holds every buffer: skip this preview frame
+            {
+                // the canvas holds every buffer: skip this preview frame, the redraw brings them back
+                ParentCamera?.UpdatePreview();
+                return true;
+            }
 
             // bilinear downscale + Y-flip (encoder surface is bottom-up), as GlPreviewScaler does
             GLES30.GlBindFramebuffer(GLES30.GlReadFramebuffer, 0);

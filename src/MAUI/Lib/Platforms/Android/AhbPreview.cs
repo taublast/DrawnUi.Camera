@@ -15,7 +15,8 @@ namespace DrawnUi.Camera
     internal sealed unsafe class AhbPreview
     {
         /// <summary>
-        /// Number of buffers (3 for the camera preview: one written, one ready, one shown).
+        /// Number of buffers: one written, one ready, one shown, and two for pictures the app's own drawing still holds
+        /// (a shader keeps the last picture it drew until it draws the next one).
         /// </summary>
         public readonly int Count;
 
@@ -43,7 +44,7 @@ namespace DrawnUi.Camera
         IntPtr _glContext;
         readonly int[] _canvasTex;
 
-        public AhbPreview(int width, int height, int count = 3)
+        public AhbPreview(int width, int height, int count)
         {
             Width = width;
             Height = height;

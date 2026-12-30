@@ -15,10 +15,6 @@
   <string>Allow access to the camcorder for the camera</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>Allow microphone access for the camera</string>
-  <key>NSPhotoLibraryAddUsageDescription</key>
-  <string>Allow access to the library to save photos</string>
-  <key>NSPhotoLibraryUsageDescription</key>
-  <string>Allow access to the library to save photos</string>
   <key>NSLocationWhenInUseUsageDescription</key>
   <string>To be able to geotag photos and videos</string>
   <key>UIRequiredDeviceCapabilities</key>

@@ -202,7 +202,9 @@ namespace DrawnUi.Camera
         }
 
         /// <summary>
-        /// GL thread: a free buffer to render the next frame into, or -1 when the canvas still holds all of them.
+        /// GL thread: a buffer to render the next frame into, or -1 when the canvas still holds all of them.
+        /// With none free, the finished frame the canvas did not take is replaced: after a recording the canvas takes no
+        /// frame before a new one is written, so waiting for it to take the old one would never end.
         /// </summary>
         public int BeginWrite()
         {
@@ -211,6 +213,11 @@ namespace DrawnUi.Camera
                 if (Interlocked.CompareExchange(ref _state[i], Writing, Free) == Free)
                     return i;
             }
+
+            int waiting = Interlocked.Exchange(ref _latest, -1);
+            if (waiting >= 0 && Interlocked.CompareExchange(ref _state[waiting], Writing, Ready) == Ready)
+                return waiting;
+
             return -1;
         }
 

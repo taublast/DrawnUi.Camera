@@ -24,7 +24,7 @@ namespace CameraTests.Views
             NeedPermissionsSet = NeedPermissions.Camera | NeedPermissions.Microphone;
 
             //GPS metadata
-            this.InjectGpsLocation = true;
+            this.InjectGpsLocation = false; // TEMP probe: no location prompt
 
             //audio 
             this.EnableAudioMonitoring = false;

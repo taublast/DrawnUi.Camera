@@ -252,7 +252,7 @@ public partial class MainPage : BasePageReloadable, IDisposable
             CameraControl.CaptureSuccess += OnCaptureSuccess;
             CameraControl.CaptureFailed += OnCaptureFailed;
             CameraControl.OnError += OnCameraError;
-            CameraControl.RecordingSuccess += OnVideoRecordingSuccess;
+            // TEMP probe, saves nothing: CameraControl.RecordingSuccess += OnVideoRecordingSuccess;
             CameraControl.RecordingProgress += OnVideoRecordingProgress;
             CameraControl.AudioSampleAvailable += OnAudioCaptured;
 

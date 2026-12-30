@@ -723,11 +723,121 @@ public partial class SkiaCamera
             // Pre-recording: Circular buffer keeps last N seconds (bounded memory)
             _audioBuffer?.Write(sample);
         }
-        else if (IsRecording && _liveAudioWriter != null)
+        else
         {
+            lock (_startAudioLock)
+            {
+                if (_startAudio != null)
+                {
+                    var timestampNs = sample.TimestampNs;
+                    if (!CutPausedAudio(ref timestampNs)) // a pause may be as long as the user likes: keep none of it
+                        _startAudio.Add(sample);
+
+                    WriteStartAudio();
+                    return;
+                }
+            }
+
             // Live recording: Stream directly to file (OOM-safe)
-            WriteSampleToLiveAudioWriter(sample);
+            if (IsRecording && _liveAudioWriter != null)
+                WriteSampleToLiveAudioWriter(sample);
         }
+    }
+
+    // A live recording without pre-recording: the sound from the press on is kept here until its file writer runs and
+    // the first video frame is written. That frame is the clip's time 0, the sound file begins at the same moment.
+    private readonly object _startAudioLock = new();
+    private volatile List<AudioSample> _startAudio; // null: the sound goes straight to the file
+    private bool _startAudioWriterReady;
+    private long _captureStartUptimeNs; // _captureVideoStartTime on the audio samples' clock
+
+    /// <summary>
+    /// The microphone already runs for the preview in video mode: the recording takes it over, building another audio
+    /// engine takes a few tenths of a second without sound. Not when its settings changed since, or when iOS stopped it.
+    /// </summary>
+    private void TakeOverPreviewAudioCapture()
+    {
+        lock (_startAudioLock)
+        {
+            _startAudio = EnableAudioRecording ? new List<AudioSample>() : null;
+            _startAudioWriterReady = false;
+        }
+
+        if (!EnableAudioRecording || _audioCapture != null ||
+            _previewAudioCapture is not AudioCaptureApple { IsDelivering: true } running ||
+            running.AudioMode != AudioMode || running.DeviceIndex != AudioDeviceIndex ||
+            running.SampleRate != AudioSampleRate || running.Channels != AudioChannels || running.BitDepth != AudioBitDepth)
+            return;
+
+        _audioCapture = running; // first: a preview start still finishing must see that it is not its own any more
+        System.Threading.Interlocked.Increment(ref _previewAudioToken);
+        _previewAudioCapture = null;
+        running.SampleAvailable += OnAudioSampleAvailable; // before the removal: no buffer is missed in between
+        running.SampleAvailable -= OnPreviewAudioSampleAvailable;
+    }
+
+    /// <summary>
+    /// Writes the sound kept since the press, cut to begin with the first video frame, once both are known.
+    /// Called under <see cref="_startAudioLock"/>.
+    /// </summary>
+    private void WriteStartAudio()
+    {
+        if (!_startAudioWriterReady || _captureVideoEncoder is not AppleVideoToolboxEncoder encoder)
+            return;
+
+        var firstFrame = encoder.GetFirstLiveFrameTimestamp();
+        if (firstFrame < 0)
+            return;
+
+        var videoStartNs = _captureStartUptimeNs + (long)(firstFrame * 1_000_000_000);
+        var written = false;
+        foreach (var kept in _startAudio)
+        {
+            var sample = kept;
+            var endNs = sample.TimestampNs; // a buffer is stamped when it arrives, after its last sample
+            if (CutPausedAudio(ref endNs))
+                continue;
+
+            var frameBytes = sample.Channels * sample.BytesPerSample;
+            var lengthNs = sample.SampleCount * 1_000_000_000L / sample.SampleRate;
+            var startNs = endNs - lengthNs;
+
+            if (!written)
+            {
+                if (endNs <= videoStartNs)
+                    continue; // before the clip
+
+                var shift = (int)((videoStartNs - startNs) * sample.SampleRate / 1_000_000_000) * frameBytes;
+                if (shift >= sample.Data.Length)
+                    continue;
+
+                if (shift > 0)
+                {
+                    sample.Data = sample.Data[shift..];
+                }
+                else if (shift < 0)
+                {
+                    // the microphone came up after the picture: silence until then
+                    var padded = new byte[sample.Data.Length - shift];
+                    sample.Data.CopyTo(padded, -shift);
+                    sample.Data = padded;
+                }
+
+                // later samples are placed by their arrival, one buffer after their first sample
+                _liveAudioFirstTimestampNs = videoStartNs + lengthNs;
+                written = true;
+                AppendToLiveAudioWriter(sample, 0);
+            }
+            else
+            {
+                AppendToLiveAudioWriter(sample, startNs - videoStartNs);
+            }
+        }
+
+        if (written)
+            _startAudio = null;
+        else
+            _startAudio.Clear();
     }
 
     /// <summary>The recording start in progress: a stop or abort that comes meanwhile waits for it.</summary>
@@ -777,9 +887,29 @@ public partial class SkiaCamera
             Debug.WriteLine("[StartRealtimeVideoProcessing] Passed shared Metal context to encoder (no shader compilation)");
         }
 
-        ICaptureVideoEncoder oldEncoderToReturn = null;
-        
-        // Configuration phase - working with local 'appleEncoder' variable
+        // ARCHITECTURAL FIX: Encoder handles VIDEO ONLY - never pass audio buffer to encoder
+        appleEncoder.SetAudioBuffer(null);
+
+        // Live recording: the picture does not wait for the sound. What the microphone delivers meanwhile is kept
+        // (_startAudio) and cut to begin with the first frame.
+        var audioStart = StartRecordingAudio();
+        if (IsPreRecording || preserveCurrentEncoder)
+            await audioStart;
+
+        try
+        {
+            return await StartRecordingVideo(appleEncoder, preserveCurrentEncoder);
+        }
+        finally
+        {
+            await audioStart; // a stop that waits for the start finds both running
+        }
+    }
+
+    /// <summary>Starts the recording's microphone and its sound file. Never throws: a clip without sound is still a clip.</summary>
+    private async Task StartRecordingAudio()
+    {
+        var live = IsRecording; // a stop may come while this waits
         if (EnableAudioRecording)
         {
             try
@@ -818,24 +948,6 @@ public partial class SkiaCamera
                     // Creates AVAssetWriter/Input but doesn't start writing yet
                     EnsureLiveAudioWriterPreAllocated(AudioSampleRate, AudioChannels);
                 }
-                else if (IsRecording && _liveAudioWriter == null)
-                {
-                    // Live-only (no pre-recording): Start streaming writer immediately
-                    // the writer, the audio engine and the encoder below wait on system services: never on the UI
-                    // thread, where a record tap starts them (inside a canvas draw, ~0.4 s of frozen UI per start)
-                    int sampleRate = AudioSampleRate, channels = AudioChannels;
-                    if (await Task.Run(() => StartLiveAudioWriter(sampleRate, channels)))
-                    {
-                        Debug.WriteLine("[StartRealtimeVideoProcessing] Started STREAMING audio writer for live recording (OOM-safe)");
-                    }
-                    else
-                    {
-                        Debug.WriteLine("[StartRealtimeVideoProcessing] Warning: Failed to start streaming audio writer");
-                    }
-                }
-
-                // ARCHITECTURAL FIX: Encoder handles VIDEO ONLY - never pass audio buffer to encoder
-                appleEncoder.SetAudioBuffer(null);
 
                 // Start audio capture if not already running (survives transition)
                 if (_audioCapture != null && !_audioCapture.IsCapturing)
@@ -848,7 +960,29 @@ public partial class SkiaCamera
                 }
                 else if (_audioCapture?.IsCapturing == true)
                 {
-                    Debug.WriteLine("[StartRealtimeVideoProcessing] Audio capture already running (surviving transition)");
+                    Debug.WriteLine("[StartRealtimeVideoProcessing] Audio capture already running");
+                }
+
+                if (live && _liveAudioWriter == null)
+                {
+                    // Live-only (no pre-recording): the microphone above runs first, its sound is kept until this is ready
+                    // the writer, the audio engine and the encoder below wait on system services: never on the UI
+                    // thread, where a record tap starts them (inside a canvas draw, ~0.4 s of frozen UI per start)
+                    int sampleRate = AudioSampleRate, channels = AudioChannels;
+                    if (await Task.Run(() => StartLiveAudioWriter(sampleRate, channels)))
+                    {
+                        Debug.WriteLine("[StartRealtimeVideoProcessing] Started STREAMING audio writer for live recording (OOM-safe)");
+                        lock (_startAudioLock)
+                        {
+                            _startAudioWriterReady = true;
+                            if (_startAudio != null)
+                                WriteStartAudio();
+                        }
+                    }
+                    else
+                    {
+                        Debug.WriteLine("[StartRealtimeVideoProcessing] Warning: Failed to start streaming audio writer");
+                    }
                 }
             }
             catch (Exception ex)
@@ -856,6 +990,11 @@ public partial class SkiaCamera
                 Debug.WriteLine($"[SkiaCamera] Audio init error: {ex}");
             }
         }
+    }
+
+    private async Task<ICaptureVideoEncoder> StartRecordingVideo(AppleVideoToolboxEncoder appleEncoder, bool preserveCurrentEncoder)
+    {
+        ICaptureVideoEncoder oldEncoderToReturn = null;
 
         // Set parent reference and pre-recording mode
         appleEncoder.ParentCamera = this;
@@ -1023,6 +1162,7 @@ public partial class SkiaCamera
         if (!preserveCurrentEncoder || _preRecordingDurationTracked == TimeSpan.Zero)
         {
             _captureVideoStartTime = DateTime.Now;
+            _captureStartUptimeNs = AudioClockNs();
         }
         // else: Keep original _captureVideoStartTime for seamless pre-rec → live transition
 
@@ -2497,6 +2637,12 @@ public partial class SkiaCamera
             {
                 // Stop the streaming audio writer and get its file path (instant - already on disk)
                 stopwatchStep.Restart();
+                lock (_startAudioLock)
+                {
+                    if (_startAudio != null)
+                        WriteStartAudio(); // a clip shorter than an audio buffer
+                    _startAudio = null;
+                }
                 liveAudioFilePath = await StopLiveAudioWriterAsync();
                 stopwatchStep.Stop();
                 if (!string.IsNullOrEmpty(liveAudioFilePath))
@@ -3038,6 +3184,9 @@ public partial class SkiaCamera
             else if (!IsRecording)
             {
                 Debug.WriteLine("[StartVideoRecording] Starting normal recording (no pre-recording)");
+                if (UseRealtimeVideoProcessing && ProcessFrame != null)
+                    TakeOverPreviewAudioCapture(); // before the event below: the sound counts from the press
+
                 SetIsRecordingVideo(true);
 
                 // Lock the current device rotation for the entire recording session
@@ -3372,6 +3521,28 @@ public partial class SkiaCamera
                 long normalizedNs = timestampNs - _liveAudioFirstTimestampNs;
                 if (normalizedNs < 0) normalizedNs = 0;
 
+                AppendToLiveAudioWriter(sample, normalizedNs);
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"[WriteSampleToLiveAudioWriter] Exception: {ex.Message}");
+            }
+        }
+    }
+
+    /// <summary>Appends a sample at its time in the live audio file.</summary>
+    private void AppendToLiveAudioWriter(AudioSample sample, long normalizedNs)
+    {
+        lock (_liveAudioWriterLock)
+        {
+            if (_liveAudioWriter == null || _liveAudioInput == null ||
+                _liveAudioWriter.Status != AVAssetWriterStatus.Writing)
+            {
+                return;
+            }
+
+            try
+            {
                 // The sample buffer owns a copy of the audio: released with it once the writer is done,
                 // so nothing accumulates for the length of the clip
                 using var cmSampleBuffer = CreateCMSampleBufferFromAudio(sample, normalizedNs);
@@ -3388,7 +3559,7 @@ public partial class SkiaCamera
             }
             catch (Exception ex)
             {
-                Debug.WriteLine($"[WriteSampleToLiveAudioWriter] Exception: {ex.Message}");
+                Debug.WriteLine($"[AppendToLiveAudioWriter] Exception: {ex.Message}");
             }
         }
     }
@@ -3473,6 +3644,7 @@ public partial class SkiaCamera
         _liveAudioFilePath = null;
         _liveAudioFirstTimestampNs = -1;
         _liveAudioWriterPreAllocated = false;
+        _startAudio = null;
     }
 
     /// <summary>
@@ -3920,6 +4092,9 @@ public partial class SkiaCamera
     /// <summary>Disposes this capture and clears the field when it still holds it.</summary>
     private void ReleasePreviewAudioCapture(IAudioCapture capture)
     {
+        if (ReferenceEquals(_audioCapture, capture))
+            return; // a recording took it over
+
         if (ReferenceEquals(_previewAudioCapture, capture))
             _previewAudioCapture = null;
 

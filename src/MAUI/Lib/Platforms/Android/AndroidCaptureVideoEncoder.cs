@@ -254,7 +254,13 @@ namespace DrawnUi.Camera
         private readonly Queue<QueuedFrame> _frameQueue = new();
         private readonly int _maxQueuedFrames = 90;  // Max 3 seconds @ 30fps
 
-        internal GRContext CurrentGrContext => _grContext;
+        [ThreadStatic] private static AndroidCaptureVideoEncoder _onThisThread;
+
+        /// <summary>
+        /// The encoder whose GL thread is the calling thread, else null. A GRContext belongs to one thread: only code
+        /// that finds its encoder here may draw with the encoder's one.
+        /// </summary>
+        internal static AndroidCaptureVideoEncoder OnThisThread => _onThisThread;
 
         // Drop only the warm-up dummy encoded sample before recording actually begins.
         private bool _skipFirstEncodedSample = true;
@@ -2048,7 +2054,7 @@ namespace DrawnUi.Camera
         }
 
         internal bool TryScaleGpuImageForML(SKImage sourceImage, int targetWidth, int targetHeight, byte[] outputBuffer,
-            float cropRatio, int outputRotation)
+            float cropRatio, int outputRotation, FilterQuality quality = FilterQuality.Medium)
         {
             if (_grContext == null || sourceImage == null)
                 return false;
@@ -2069,7 +2075,7 @@ namespace DrawnUi.Camera
                 return false;
 
             _mlPaint ??= new SKPaint();
-            var sampling = SkiaSamplingOptions.GetSamplingOptions(FilterQuality.Medium);
+            var sampling = SkiaSamplingOptions.GetSamplingOptions(quality);
             SkiaCamera.GetDrawSizeForOutputRotation(targetWidth, targetHeight, outputRotation, out int drawWidth, out int drawHeight);
             var src = SkiaCamera.GetCenterCropSourceRect(sourceImage.Width, sourceImage.Height, drawWidth, drawHeight, cropRatio);
             var dst = new SKRect(0, 0, drawWidth, drawHeight);
@@ -2206,6 +2212,7 @@ namespace DrawnUi.Camera
         private void GpuEncodingLoop()
         {
             _glThreadId = Environment.CurrentManagedThreadId;
+            _onThisThread = this;
 
             while (!_stopGpuThread)
             {
@@ -4364,6 +4371,9 @@ namespace DrawnUi.Camera
             _cpuBitmap = null;
 
             _nv12Buffer = null;
+
+            _mlGpuSurface?.Dispose();
+            _mlGpuSurface = null;
 
             _skSurface?.Dispose();
             _skSurface = null;

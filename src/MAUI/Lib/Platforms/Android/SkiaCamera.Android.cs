@@ -2455,6 +2455,7 @@ public partial class SkiaCamera
     #region ML Frame Helper
 
     // Cached resources for TryGetRgba legacy (CPU) path — avoids per-call allocations
+    private readonly object _mlCpuLock = new();
     private SKPaint _mlPaint;
     private SKSurface _mlSurface;
     private int _mlSurfaceWidth;
@@ -2469,21 +2470,19 @@ public partial class SkiaCamera
     {
         // GPU path: rawImage is null, raw frame is in GL FBO 0 — delegate to encoder's GPU scaler.
         // MUST be called synchronously from OnRawFrameAvailable while EGL context is current.
+        // Two threads deliver raw frames, at a recording start both at once: the canvas (camera preview) and the encoder.
+        // Each draws with its own GRContext only.
+        var encoder = AndroidCaptureVideoEncoder.OnThisThread;
         if (rawImage == null)
-        {
-            if (_captureVideoEncoder is AndroidCaptureVideoEncoder droidEnc)
-                return droidEnc.TryScaleRawFrameForML(targetWidth, targetHeight, outputBuffer, cropRatio, outputRotation);
-            return false;
-        }
+            return encoder != null && encoder.TryScaleRawFrameForML(targetWidth, targetHeight, outputBuffer, cropRatio, outputRotation);
 
-        if (_captureVideoEncoder is AndroidCaptureVideoEncoder gpuEncoder && gpuEncoder.CurrentGrContext != null)
+        if (encoder != null)
         {
-            if (TryGetRgbaGpuCore(gpuEncoder.CurrentGrContext, rawImage, targetWidth, targetHeight, outputBuffer, outputRotation, cropRatio))
+            if (encoder.TryScaleGpuImageForML(rawImage, targetWidth, targetHeight, outputBuffer, cropRatio, outputRotation, FilterQuality.Low))
                 return true;
         }
-
         // a preview frame sampled from its hardware buffer lives on the canvas's GRContext (this runs during paint)
-        if (rawImage.IsTextureBacked && Superview?.GetGRContext() is { } canvasContext)
+        else if (rawImage.IsTextureBacked && Superview?.GetGRContext() is { } canvasContext)
         {
             if (TryGetRgbaGpuCore(canvasContext, rawImage, targetWidth, targetHeight, outputBuffer, outputRotation, cropRatio))
                 return true;
@@ -2496,40 +2495,43 @@ public partial class SkiaCamera
 
         var info = new SKImageInfo(targetWidth, targetHeight, SKColorType.Rgba8888, SKAlphaType.Premul);
 
-        if (_mlSurface == null || _mlSurfaceWidth != targetWidth || _mlSurfaceHeight != targetHeight)
+        lock (_mlCpuLock)
         {
-            _mlSurface?.Dispose();
-            _mlSurface = SKSurface.Create(info);
-            _mlSurfaceWidth = targetWidth;
-            _mlSurfaceHeight = targetHeight;
-        }
-        if (_mlSurface == null)
-            return false;
+            if (_mlSurface == null || _mlSurfaceWidth != targetWidth || _mlSurfaceHeight != targetHeight)
+            {
+                _mlSurface?.Dispose();
+                _mlSurface = SKSurface.Create(info);
+                _mlSurfaceWidth = targetWidth;
+                _mlSurfaceHeight = targetHeight;
+            }
+            if (_mlSurface == null)
+                return false;
 
-        _mlPaint ??= new SKPaint();
-        var sampling = SkiaSamplingOptions.GetSamplingOptions(FilterQuality.Low);
-        GetDrawSizeForOutputRotation(targetWidth, targetHeight, outputRotation, out int drawWidth, out int drawHeight);
-        var src = GetCenterCropSourceRect(rawImage.Width, rawImage.Height, drawWidth, drawHeight, cropRatio);
-        var dst = new SKRect(0, 0, drawWidth, drawHeight);
-        _mlSurface.Canvas.Clear(SKColors.Transparent);
-        _mlSurface.Canvas.Save();
-        ApplyCanvasOutputRotation(_mlSurface.Canvas, targetWidth, targetHeight, outputRotation);
-        _mlSurface.Canvas.DrawImage(rawImage, src, dst, sampling, _mlPaint);
-        _mlSurface.Canvas.Restore();
-        _mlSurface.Canvas.Flush();
+            _mlPaint ??= new SKPaint();
+            var sampling = SkiaSamplingOptions.GetSamplingOptions(FilterQuality.Low);
+            GetDrawSizeForOutputRotation(targetWidth, targetHeight, outputRotation, out int drawWidth, out int drawHeight);
+            var src = GetCenterCropSourceRect(rawImage.Width, rawImage.Height, drawWidth, drawHeight, cropRatio);
+            var dst = new SKRect(0, 0, drawWidth, drawHeight);
+            _mlSurface.Canvas.Clear(SKColors.Transparent);
+            _mlSurface.Canvas.Save();
+            ApplyCanvasOutputRotation(_mlSurface.Canvas, targetWidth, targetHeight, outputRotation);
+            _mlSurface.Canvas.DrawImage(rawImage, src, dst, sampling, _mlPaint);
+            _mlSurface.Canvas.Restore();
+            _mlSurface.Canvas.Flush();
 
-        using var snapshot = _mlSurface.Snapshot();
-        if (snapshot == null)
-            return false;
+            using var snapshot = _mlSurface.Snapshot();
+            if (snapshot == null)
+                return false;
 
-        var handle = System.Runtime.InteropServices.GCHandle.Alloc(outputBuffer, System.Runtime.InteropServices.GCHandleType.Pinned);
-        try
-        {
-            return snapshot.ReadPixels(info, handle.AddrOfPinnedObject(), targetWidth * 4, 0, 0);
-        }
-        finally
-        {
-            handle.Free();
+            var handle = System.Runtime.InteropServices.GCHandle.Alloc(outputBuffer, System.Runtime.InteropServices.GCHandleType.Pinned);
+            try
+            {
+                return snapshot.ReadPixels(info, handle.AddrOfPinnedObject(), targetWidth * 4, 0, 0);
+            }
+            finally
+            {
+                handle.Free();
+            }
         }
     }
 

@@ -21,8 +21,15 @@ public static class RecordingStartProbe
                 cam = page?.GetType().GetField("CameraControl", BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(page) as AppCamera;
             }
 
-            for (var i = 0; i < 600 && cam.State != HardwareState.On; i++)
+            // however long the prompts stay open: nothing is recorded before the camera is on
+            for (var i = 0; cam.State != HardwareState.On; i++)
+            {
+                if (i % 100 == 0)
+                    Console.WriteLine($"[RecStart] waiting for the camera, state {cam.State}");
                 await Task.Delay(100);
+            }
+
+            Console.WriteLine("[RecStart] camera on");
 
             foreach (var quality in new[] { VideoQuality.Standard, VideoQuality.High })
             {

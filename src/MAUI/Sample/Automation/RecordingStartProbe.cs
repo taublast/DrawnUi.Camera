@@ -25,7 +25,10 @@ public static class RecordingStartProbe
             for (var i = 0; cam.State != HardwareState.On; i++)
             {
                 if (i % 100 == 0)
-                    Console.WriteLine($"[RecStart] waiting for the camera, state {cam.State}");
+                    Console.WriteLine($"[RecStart] waiting for the camera, state {cam.State}, IsOn {cam.IsOn}, "
+                        + $"in front {!Super.InBackground}, asks for {cam.NeedPermissionsSet}, "
+                        + $"camera {AVFoundation.AVCaptureDevice.GetAuthorizationStatus(AVFoundation.AVAuthorizationMediaType.Video)}, "
+                        + $"microphone {AVFoundation.AVCaptureDevice.GetAuthorizationStatus(AVFoundation.AVAuthorizationMediaType.Audio)}");
                 await Task.Delay(100);
             }
 

@@ -1826,10 +1826,10 @@ public partial class SkiaCamera
     /// </summary>
     public static async Task<bool> RequestGalleryPermissions()
     {
-        // Photos AddOnly (iOS 14+) returns Authorized or Limited when the user allows adding media
-        var authStatus = await Photos.PHPhotoLibrary.RequestAuthorizationAsync(Photos.PHAccessLevel.ReadWrite);
-        return authStatus == Photos.PHAuthorizationStatus.Authorized ||
-               authStatus == Photos.PHAuthorizationStatus.Limited;
+        // TEMP probe: never asks for the photo library
+        Console.WriteLine($"[RecStart] something asked for photos: {Environment.StackTrace}");
+        await Task.CompletedTask;
+        return true;
     }
 
 

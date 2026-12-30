@@ -21,7 +21,7 @@ namespace CameraTests.Views
         public AppCamera()
         {
             //set defaults for this camera
-            NeedPermissionsSet = NeedPermissions.Camera | NeedPermissions.Gallery | NeedPermissions.Microphone;
+            NeedPermissionsSet = NeedPermissions.Camera | NeedPermissions.Microphone;
 
             //GPS metadata
             this.InjectGpsLocation = true;

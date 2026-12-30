@@ -868,9 +868,6 @@ public partial class SkiaCamera
         lock (_audioPauseLock)
             _audioPauses.Clear(); // a new recording starts unpaused
 
-        // Stop preview audio - recording will take over with its own audio capture
-        StopPreviewAudioCapture();
-
         // Pre-warm shared Metal context (compiles shaders) on first call.
         // Subsequent encoders reuse it — no shader compilation at transition time.
         EnsureSharedMetalContextPreWarmed();
@@ -910,6 +907,14 @@ public partial class SkiaCamera
     private async Task StartRecordingAudio()
     {
         var live = IsRecording; // a stop may come while this waits
+
+        // A preview microphone the recording did not take over ends before the recording's own starts. On a worker for a
+        // live recording: one that is still starting is waited for, and the picture must not wait with it.
+        if (live)
+            await Task.Run(() => StopPreviewAudioCapture());
+        else
+            StopPreviewAudioCapture();
+
         if (EnableAudioRecording)
         {
             try

@@ -528,6 +528,49 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
     [System.Runtime.InteropServices.DllImport("/System/Library/Frameworks/CoreMedia.framework/CoreMedia")]
     static extern IntPtr CMSampleBufferGetImageBuffer(IntPtr sbuf);
 
+    [System.Runtime.InteropServices.DllImport("/System/Library/Frameworks/CoreVideo.framework/CoreVideo")]
+    static extern IntPtr CVPixelBufferGetIOSurface(IntPtr buffer);
+
+    [System.Runtime.InteropServices.DllImport("/System/Library/Frameworks/IOSurface.framework/IOSurface")]
+    static extern uint IOSurfaceGetID(IntPtr surface);
+
+    /// <summary>
+    /// iPhone: the surfaces wrapped since the camera started, one texture each, kept until the next start. After a start
+    /// the camera writes up to a dozen frames into a second surface before it settles on the first one: the preview and a
+    /// recording follow the surface of the current frame. Under <see cref="_lockPreviewTexture"/>.
+    /// </summary>
+    private readonly List<(uint Surface, IMTLTexture Texture)> _surfaceTextures = new(MaxSurfaceTextures);
+    private const int MaxSurfaceTextures = 4;
+    private uint _previewTextureSurface;
+
+    // frames since the camera started, counted up to LiveFrame: the first ones come before the exposure is set
+    private int _framesSinceStart;
+    private const int LiveFrame = 3;
+
+    /// <summary>
+    /// Points the preview texture at the surface this frame came in. False when that surface is not wrapped yet.
+    /// </summary>
+    private bool UseSurfaceTexture(uint surface)
+    {
+        if (surface == 0 || surface == _previewTextureSurface)
+            return true;
+
+        lock (_lockPreviewTexture)
+        {
+            foreach (var known in _surfaceTextures)
+            {
+                if (known.Surface == surface)
+                {
+                    _previewTexture = known.Texture;
+                    _previewTextureSurface = surface;
+                    return true;
+                }
+            }
+
+            return _surfaceTextures.Count >= MaxSurfaceTextures;
+        }
+    }
+
     public IMTLTexture PreviewTexture
     {
         get
@@ -2938,6 +2981,9 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
             _previewTexture = null;
             _previewTextureWidth = 0;
             _previewTextureHeight = 0;
+            _previewTextureSurface = 0;
+            _surfaceTextures.Clear();
+            _framesSinceStart = 0;
         }
         // Flush texture cache to release memory
         _previewTextureCache?.Flush(CVOptionFlags.None);
@@ -3136,7 +3182,7 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
         try
         {
             // ============================================================
-            // Create Metal texture ONCE, then do NOTHING!
+            // Create a Metal texture ONCE per surface, then do NOTHING!
             // The texture auto-updates because camera reuses IOSurface pool.
             // ============================================================
             // The camera keeps writing into the buffer that was wrapped, so the wrap is made once. Not on every
@@ -3145,8 +3191,18 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
             // until a restart happened to start on the reused buffer (Mac Catalyst, 2026-11-19). The buffer is
             // compared by handle, no allocation per frame; another one is wrapped again.
             var frameBuffer = RewrapOnBufferChange && sampleBuffer.Handle != IntPtr.Zero ? CMSampleBufferGetImageBuffer(sampleBuffer.Handle) : IntPtr.Zero;
+            uint surface = 0;
+            if (!RewrapOnBufferChange && sampleBuffer.Handle != IntPtr.Zero)
+            {
+                var image = CMSampleBufferGetImageBuffer(sampleBuffer.Handle);
+                var surfaceRef = image == IntPtr.Zero ? IntPtr.Zero : CVPixelBufferGetIOSurface(image);
+                if (surfaceRef != IntPtr.Zero)
+                    surface = IOSurfaceGetID(surfaceRef);
+            }
+
             if (_previewTexture == null //our lill trick we wrap (create _previewTexture) only once, then camera writes directly to it
-                || frameBuffer != IntPtr.Zero && frameBuffer != _previewTextureBuffer)
+                || frameBuffer != IntPtr.Zero && frameBuffer != _previewTextureBuffer
+                || !UseSurfaceTexture(surface))
             {
                 // FIRST FRAME ONLY: Create texture cache and texture
                 pixelBuffer = sampleBuffer.GetImageBuffer() as CVPixelBuffer;
@@ -3206,6 +3262,11 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
                         _previewTextureWidth = (int)width;
                         _previewTextureHeight = (int)height;
                         retireFence = _gpuTicket; // every reader that could hold the replaced texture has a ticket <= this
+                        if (surface != 0)
+                        {
+                            _previewTextureSurface = surface;
+                            _surfaceTextures.Add((surface, _previewTexture));
+                        }
                     }
                     if (RewrapOnBufferChange)
                     {
@@ -3260,6 +3321,9 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
                     }
                 }
             }
+
+            if (_framesSinceStart < LiveFrame && ++_framesSinceStart == LiveFrame)
+                FormsControl?.OnCameraPictureLive();
 
             // Signal preview thread that new frame data is available in texture
             lock (_lockPendingBuffer)

@@ -1304,8 +1304,19 @@ public partial class SkiaCamera : SkiaControl
             StopPreviewAudioCapture();
         }
 
+#if IOS || MACCATALYST
+
+        // the camera is back with its first exposed picture (OnCameraPictureLive), not yet with State On
+        if (state == HardwareState.On && _restarting && _mockBitmap != null)
+            EndRestart();
+
+#else
+
         if (state == HardwareState.On && _restarting)
             EndRestart();
+
+#endif
+
     }
 
 
@@ -1524,11 +1535,22 @@ public partial class SkiaCamera : SkiaControl
     // set from a settings change until the camera is back after the restart it causes
     private TaskCompletionSource _restartDone;
 
-    // the restart runs: the next State On ends it
+    // the restart runs: the next State On ends it, on iPhone and Mac the first exposed picture after it
     private volatile bool _restarting;
 
     // 1 while StartVideoRecording waits for a restart
     private int _recordingWaits;
+
+#if IOS || MACCATALYST
+
+    /// <summary>Called on the camera thread once per camera start, when its picture is exposed.</summary>
+    internal void OnCameraPictureLive()
+    {
+        if (_restarting)
+            EndRestart();
+    }
+
+#endif
 
     private void EndRestart()
     {

@@ -535,12 +535,12 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
     static extern uint IOSurfaceGetID(IntPtr surface);
 
     /// <summary>
-    /// iPhone: the surfaces wrapped since the camera started, one texture each, kept until the next start. After a start
-    /// the camera writes up to a dozen frames into a second surface before it settles on the first one: the preview and a
-    /// recording follow the surface of the current frame. Under <see cref="_lockPreviewTexture"/>.
+    /// iPhone: the surfaces wrapped since the camera started, one texture each. After a start the camera can write into
+    /// other surfaces before it settles on the first one: the preview and a recording follow the surface of the current
+    /// frame. Under <see cref="_lockPreviewTexture"/>.
     /// </summary>
     private readonly List<(uint Surface, IMTLTexture Texture)> _surfaceTextures = new(MaxSurfaceTextures);
-    private const int MaxSurfaceTextures = 4;
+    private const int MaxSurfaceTextures = 8;
     private uint _previewTextureSurface;
 
     // frames since the camera started, counted up to LiveFrame: the first ones come before the exposure is set
@@ -567,7 +567,10 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
                 }
             }
 
-            return _surfaceTextures.Count >= MaxSurfaceTextures;
+            if (_surfaceTextures.Count >= MaxSurfaceTextures)
+                _surfaceTextures.Clear(); // wrapped again when they come back; a reader keeps the texture it took
+
+            return false;
         }
     }
 
@@ -3280,9 +3283,13 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
                         _previewCvTexture = cvTexture;
                         ReleaseRetiredCvTextures();
                     }
-                    // NOTE: cvTexture (CVMetalTexture wrapper) is intentionally NOT disposed here.
-                    // The CVMetalTextureRef must stay alive to keep the IMTLTexture's IOSurface
-                    // backing valid. This is a one-time allocation (first frame only), not per-frame.
+                    else
+                    {
+                        // The texture keeps its surface alive by itself. The wrapper is released now, not at GC: until
+                        // then the camera cannot write into this surface again and goes on in other ones.
+                        cvTexture.Dispose();
+                        _previewTextureCache.Flush(CVOptionFlags.None);
+                    }
 
                     System.Diagnostics.Debug.WriteLine($"[NativeCameraiOS] Metal texture created ONCE: {width}x{height}");
 
@@ -3297,13 +3304,11 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
                 finally
                 {
                     pixelBuffer.Unlock(CVPixelBufferLock.None);
-                    if (RewrapOnBufferChange)
-                    {
-                        // GetImageBuffer() wraps with a retain of its own (owns: false); the texture keeps the buffer
-                        // now, and a wrapper left to GC holds a re-wrapped buffer out of the camera's pool
-                        pixelBuffer.Dispose();
-                        pixelBuffer = null;
-                    }
+
+                    // GetImageBuffer() wraps with a retain of its own (owns: false); the texture keeps the surface
+                    // now, and a wrapper left to GC holds the buffer out of the camera's pool
+                    pixelBuffer.Dispose();
+                    pixelBuffer = null;
                 }
             }
             else

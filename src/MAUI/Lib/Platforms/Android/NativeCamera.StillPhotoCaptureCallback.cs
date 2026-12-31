@@ -48,6 +48,16 @@ namespace DrawnUi.Camera
                         _camera._rawFrameLastReportTime = now;
                     }
                 }
+
+                // Throttle metadata reads to avoid per-frame Java boxed object allocations.
+                // Only a complete result has all values, a partial one would write zeros.
+                var nowNs = Android.OS.SystemClock.ElapsedRealtimeNanos();
+                if (nowNs - _lastMetadataTimeNs > MetadataIntervalNs)
+                {
+                    _lastMetadataTimeNs = nowNs;
+                    NativeCamera.FillMetadata(_camera.FormsControl.CameraDevice.Meta, result);
+                }
+
                 Process(result);
             }
 
@@ -58,6 +68,12 @@ namespace DrawnUi.Camera
 
             public void OnImageAvailable(ImageReader reader)
             {
+                // the picture and its result come in any order: the later one continues
+                if (!_camera._stillResultArrived)
+                {
+                    _camera._stillImageWaiting = reader;
+                    return;
+                }
 
                 Image image = null;
                 try
@@ -89,14 +105,6 @@ namespace DrawnUi.Camera
 
             private void Process(CaptureResult result)
             {
-                // Throttle metadata reads to avoid per-frame Java boxed object allocations
-                var now = Android.OS.SystemClock.ElapsedRealtimeNanos();
-                if (now - _lastMetadataTimeNs > MetadataIntervalNs)
-                {
-                    _lastMetadataTimeNs = now;
-                    NativeCamera.FillMetadata(_camera.FormsControl.CameraDevice.Meta, result);
-                }
-
                 switch (_camera.mState)
                 {
                     case NativeCamera.STATE_WAITING_LOCK:

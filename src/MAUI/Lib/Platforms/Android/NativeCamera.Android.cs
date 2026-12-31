@@ -2314,10 +2314,34 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
         }
     }
 
+    // All three are used on the camera's background thread only
+    private bool _stillResultArrived;
+    private Metadata _stillMeta;
+    private ImageReader _stillImageWaiting;
+
+    /// <summary>
+    /// The capture result of the photo is here, null if the camera could not deliver it.
+    /// A picture that came before it is processed now.
+    /// </summary>
+    private void OnStillResult(Metadata meta)
+    {
+        _stillMeta = meta;
+        _stillResultArrived = true;
+
+        var reader = _stillImageWaiting;
+        _stillImageWaiting = null;
+        if (reader != null)
+            mCaptureCallback?.OnImageAvailable(reader);
+    }
+
     internal void DoActualStillCapture()
     {
         try
         {
+            _stillResultArrived = false;
+            _stillMeta = null;
+            _stillImageWaiting = null;
+
             var stillCaptureBuilder = mCameraDevice.CreateCaptureRequest(CameraTemplate.StillCapture);
             stillCaptureBuilder.AddTarget(mImageReaderPhoto.Surface);
 
@@ -3019,7 +3043,9 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
                     break;
             }
 
-            var meta = Reflection.Clone(FormsControl.CameraDevice.Meta);
+            // the photo's own values: the preview may have written newer ones into CameraDevice.Meta
+            var meta = Reflection.Clone(_stillMeta ?? FormsControl.CameraDevice.Meta);
+            meta.Orientation = FormsControl.CameraDevice.Meta.Orientation;
             var rotation = FormsControl.DeviceRotation;
             // For front camera, sensor rotation and device rotation subtract (not add).
             // ProcessImage already bakes SensorOrientation into pixels, so the remaining

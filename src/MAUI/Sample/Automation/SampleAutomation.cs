@@ -32,6 +32,8 @@ namespace CameraTests;
 /// --stamp                        burn a frame counter into every recorded frame (checked by Mp4Check --stamps)
 /// --restart-during N             N seconds into the recording, change a setting that restarts the camera
 /// --restart-kind quality|mode|format  which setting: photo quality, capture mode (to Still), or another video format
+/// --restart-before start|stop    change a setting that restarts the camera, then record at once: the clip must begin when
+///                                the camera is back. "stop": the recording is stopped while it waits, so none may start
 /// --snapshot FILE.png            preview: save the frame GetPreviewImage returns off the UI thread
 /// --snapshot-ab FOLDER           preview: snapshots GPU, CPU, GPU again within seconds (colour comparison of the paths)
 /// --raw-rgba 224x224             preview or record: RawCameraFrame.TryGetRgba on every 5th raw frame (success, ms, luma)
@@ -461,6 +463,24 @@ public static class SampleAutomation
 
         var paceFrom = Clock.Elapsed.TotalMilliseconds;
         var uiGaps = UiHeartbeat(TimeSpan.FromSeconds(seconds + 2));
+        if (Arg("--restart-before") is { } before)
+        {
+            await OnMain(() =>
+                cam.PhotoQuality = cam.PhotoQuality == CaptureQuality.High ? CaptureQuality.Medium : CaptureQuality.High);
+            Log("setting changed right before the recording");
+            if (before == "stop")
+            {
+                var waiting = Task.Run(() => cam.StartVideoRecording());
+                await Task.Delay(100);
+                await cam.StopVideoRecording();
+                await waiting;
+                await Task.Delay(3000);
+                Log($"stopped while waiting, IsRecording={cam.IsRecording}");
+                result.Append($" mode=record stoppedWhileWaiting={!cam.IsRecording}");
+                return cam.IsRecording ? 1 : 0;
+            }
+        }
+
         Log("StartVideoRecording called");
         await Task.Run(() => cam.StartVideoRecording());
         Log($"recording {(pre > 0 ? "live " : "")}for {seconds} s, IsRecording={cam.IsRecording}");

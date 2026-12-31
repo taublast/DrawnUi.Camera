@@ -2079,6 +2079,9 @@ public partial class SkiaCamera
             return;
         }
 
+        if (!await WaitForPendingRestart())
+            return;
+
         Debug.WriteLine($"[StartVideoRecording] IsMainThread {MainThread.IsMainThread}, IsPreRecording={IsPreRecording}, IsRecording={IsRecording}");
 
         try

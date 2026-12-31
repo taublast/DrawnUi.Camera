@@ -1303,6 +1303,9 @@ public partial class SkiaCamera : SkiaControl
             // Camera is no longer On - stop preview audio
             StopPreviewAudioCapture();
         }
+
+        if (state == HardwareState.On && _restarting)
+            EndRestart();
     }
 
 
@@ -1488,28 +1491,69 @@ public partial class SkiaCamera : SkiaControl
         // Cancel any pending restart (resets the 500ms settling period)
         ClearInternalCache();
         _restartDebounceTimer?.Dispose();
-
+        _restarting = false; // the camera coming back from an earlier restart does not end this one
+        Interlocked.CompareExchange(ref _restartDone, new(TaskCreationOptions.RunContinuationsAsynchronously), null);
 
         // Schedule restart after 500ms of no property changes
         // If another property change happens before this fires, it will cancel and reschedule again
-        _restartDebounceTimer = new System.Threading.Timer(_ =>
+        System.Threading.Timer timer = null;
+        timer = new System.Threading.Timer(_ =>
         {
             try
             {
                 Debug.WriteLine($"[SkiaCamera] Settings settled, restarting camera");
+                _restarting = true;
                 StopInternal(true);
                 StartWithPermissionsInternal();
             }
             catch (Exception ex)
             {
                 Debug.WriteLine($"[SkiaCamera] Debounced restart failed: {ex.Message}");
+                EndRestart();
             }
             finally
             {
-                _restartDebounceTimer?.Dispose();
-                _restartDebounceTimer = null;
+                // a setting changed during this restart has a timer of its own by now: that one stays
+                timer?.Dispose();
+                Interlocked.CompareExchange(ref _restartDebounceTimer, null, timer);
             }
         }, null, TimeSpan.FromMilliseconds(500), Timeout.InfiniteTimeSpan);
+        _restartDebounceTimer = timer;
+    }
+
+    // set from a settings change until the camera is back after the restart it causes
+    private TaskCompletionSource _restartDone;
+
+    // the restart runs: the next State On ends it
+    private volatile bool _restarting;
+
+    // 1 while StartVideoRecording waits for a restart
+    private int _recordingWaits;
+
+    private void EndRestart()
+    {
+        _restarting = false;
+        Interlocked.Exchange(ref _restartDone, null)?.TrySetResult();
+    }
+
+    /// <summary>
+    /// A recording started right after a settings change (CaptureMode, Facing, a format) begins when the camera is back
+    /// with the new settings: the restart must not hit a running clip. False when the recording must not start: it was
+    /// stopped meanwhile, or another start waits already.
+    /// </summary>
+    private async Task<bool> WaitForPendingRestart()
+    {
+        var restart = Volatile.Read(ref _restartDone);
+        if (restart == null)
+            return true;
+
+        if (Interlocked.Exchange(ref _recordingWaits, 1) != 0)
+            return false;
+
+        Debug.WriteLine("[StartVideoRecording] Waiting for the camera to restart with its new settings");
+        await Task.WhenAny(restart.Task, Task.Delay(5000));
+
+        return Interlocked.Exchange(ref _recordingWaits, 0) != 0 && !IsBusy && !IsRecording;
     }
 
     #endregion
@@ -1568,6 +1612,8 @@ public partial class SkiaCamera : SkiaControl
     /// <returns>Async task</returns>
     public async Task StopVideoRecording(bool abort = false)
     {
+        Interlocked.Exchange(ref _recordingWaits, 0); // a recording that waits for a camera restart does not start
+
         if (IsBusy)
         {
             Debug.WriteLine($"[StopVideoRecording] IsBusy cannot stop");
@@ -1873,6 +1919,8 @@ public partial class SkiaCamera : SkiaControl
 
     private async Task StopInBackground()
     {
+        Interlocked.Exchange(ref _recordingWaits, 0); // a recording that waits for a camera restart does not start
+
         // the camera stops in the background: a video recording ends here and is saved, as in the system camera apps
         if (IsRecording && !IsRecordingAudioOnly)
         {
@@ -2050,6 +2098,7 @@ public partial class SkiaCamera : SkiaControl
                 }
                 else
                 {
+                    Interlocked.Exchange(ref control._recordingWaits, 0);
                     Debug.WriteLine("CAMERA TURNED OFF");
                 }
             });

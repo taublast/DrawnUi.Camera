@@ -1954,7 +1954,7 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
         {
             mState = STATE_PREVIEW;
             CapturingStill = false;
-            ReportPhotoFailed(new InvalidOperationException("the camera is off"));
+            ReportPhotoFailed(null);
         }
     }
 
@@ -2738,8 +2738,14 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
     /// </summary>
     private void ReportPhotoFailed(Exception e)
     {
-        if (Interlocked.Exchange(ref _photoPending, 0) != 0)
-            StillImageCaptureFailed?.Invoke(e);
+        if (Interlocked.Exchange(ref _photoPending, 0) == 0)
+            return;
+
+        // while the camera closes, Android throws whatever it was busy with
+        if (e == null || CaptureSession == null || FormsControl?.IsOn == false)
+            e = new InvalidOperationException("the camera is off", e);
+
+        StillImageCaptureFailed?.Invoke(e);
     }
 
     private void CaptureStillImage()
@@ -2758,7 +2764,7 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
             // camera off (no session) or closing: report it, or TakePicture never completes
             Trace.WriteLine(e);
             mState = STATE_PREVIEW;
-            ReportPhotoFailed(CaptureSession == null ? new InvalidOperationException("the camera is off", e) : e);
+            ReportPhotoFailed(e);
         }
     }
 

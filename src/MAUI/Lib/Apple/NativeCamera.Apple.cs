@@ -105,8 +105,7 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
             }
 
             // Clean up Metal scaler
-            _metalScaler?.Dispose();
-            _metalScaler = null;
+            DisposeMetalScaler();
 
             // Clean up preview texture cache
             _previewTexture = null;
@@ -2994,17 +2993,7 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
 
         // Reset Metal scaler so it is freshly initialized on next start
         // (avoids stale GPU resources after background/resume)
-        _metalScaler?.Dispose();
-        _metalScaler = null;
-
-        // Clear GPU preview texture — prevents stale Metal texture being wrapped
-        // by GetPreviewImageGpu until new frames arrive after restart
-        lock (_lockGpuPreview)
-        {
-            _gpuPreviewTexture = null;
-            _gpuPreviewWidth = 0;
-            _gpuPreviewHeight = 0;
-        }
+        DisposeMetalScaler();
 
         System.Diagnostics.Debug.WriteLine("[NativeCameraiOS] Frame processing thread stopped");
     }
@@ -3471,14 +3460,7 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
             // ring textures are produced fresh and can be wrapped with the new context.
             if (System.Threading.Interlocked.CompareExchange(ref _grContextChangedFlag, 0, 1) == 1)
             {
-                _metalScaler?.Dispose();
-                _metalScaler = null;
-                lock (_lockGpuPreview)
-                {
-                    _gpuPreviewTexture = null;
-                    _gpuPreviewWidth = 0;
-                    _gpuPreviewHeight = 0;
-                }
+                DisposeMetalScaler();
             }
 
             // Drain ObjC autoreleased objects each iteration (Metal API objects, CVMetalTexture wrappers, etc.)
@@ -3537,7 +3519,7 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
                     _metalScaler.OutputWidth != baseW ||
                     _metalScaler.OutputHeight != baseH)
                 {
-                    _metalScaler?.Dispose();
+                    DisposeMetalScaler();
                     _metalScaler = new MetalPreviewScaler();
                     if (!_metalScaler.Initialize(width, height, baseW, baseH))
                     {
@@ -3545,6 +3527,10 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
                         _metalScaler = null;
                     }
                 }
+
+                // another output size (the phone was turned): the scaler frees its textures and makes new ones
+                if (_gpuPreviewTexture != null && (_gpuPreviewWidth != outW || _gpuPreviewHeight != outH))
+                    ClearGpuPreview();
 
                 IMTLTexture outTex = null;
                 if (_metalScaler != null && _metalScaler.IsInitialized)
@@ -3710,6 +3696,26 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
     }
 
     /// <summary>
+    /// Takes the texture away from the paint thread. Always before the scaler that owns it frees it.
+    /// </summary>
+    private void ClearGpuPreview()
+    {
+        lock (_lockGpuPreview)
+        {
+            _gpuPreviewTexture = null;
+            _gpuPreviewWidth = 0;
+            _gpuPreviewHeight = 0;
+        }
+    }
+
+    private void DisposeMetalScaler()
+    {
+        ClearGpuPreview();
+        _metalScaler?.Dispose();
+        _metalScaler = null;
+    }
+
+    /// <summary>
     /// GPU zero-copy preview: wraps cached Metal texture as SKImage on paint thread.
     /// Call from SkiaCamera.Paint() which has GRContext. Returns null if no texture ready.
     /// </summary>
@@ -3718,27 +3724,26 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
         if (grContext == null)
             return null;
 
-        IMTLTexture texture = null;
-        int w = 0, h = 0;
+        // wrapped inside the lock: the image holds the texture itself from then on, before that a stop could free it
         lock (_lockGpuPreview)
         {
-            texture = _gpuPreviewTexture;
-            w = _gpuPreviewWidth;
-            h = _gpuPreviewHeight;
-        }
+            var texture = _gpuPreviewTexture;
+            var w = _gpuPreviewWidth;
+            var h = _gpuPreviewHeight;
 
-        if (texture == null || w <= 0 || h <= 0)
-            return null;
+            if (texture == null || w <= 0 || h <= 0)
+                return null;
 
-        try
-        {
-            var mtlInfo = new GRMtlTextureInfo(texture.Handle);
-            using var backendTexture = new GRBackendTexture(w, h, false, mtlInfo);
-            return SKImage.FromTexture(grContext, backendTexture, GRSurfaceOrigin.TopLeft, SKColorType.Bgra8888);
-        }
-        catch
-        {
-            return null;
+            try
+            {
+                var mtlInfo = new GRMtlTextureInfo(texture.Handle);
+                using var backendTexture = new GRBackendTexture(w, h, false, mtlInfo);
+                return SKImage.FromTexture(grContext, backendTexture, GRSurfaceOrigin.TopLeft, SKColorType.Bgra8888);
+            }
+            catch
+            {
+                return null;
+            }
         }
     }
 

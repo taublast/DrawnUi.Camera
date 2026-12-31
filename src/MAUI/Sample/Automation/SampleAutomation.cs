@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 #if WINDOWS
 using System.Diagnostics;
 using System.Globalization;
@@ -16,7 +17,9 @@ namespace CameraTests;
 /// inside this process through the camera control's own API: no desktop input is simulated. Writes a log and one RESULT line,
 /// then exits with code 0 on success.
 /// <code>
-/// --auto-run record|preview|restart-test|photo|dispose-test|mock
+/// --auto-run record|preview|restart-test|photo|dispose-test|mock|stop-test
+/// --stop-after 0,200,1500       stop-test: milliseconds from calling StartVideoRecording to calling StopVideoRecording;
+///                                6000/2000/3000 pauses after 2000 ms for 3000 ms, which come on top of the 6000
 /// --dispose-during start|recording  dispose-test: when the camera control is disposed
 /// --capture video|still          capture mode (record: video)
 /// --video-format 1280x720@30     one of the camera's video formats, or --video-quality low|standard|high|ultra
@@ -256,6 +259,7 @@ public static class SampleAutomation
                 "dispose-test" => await DisposeTest(cam, result),
                 "ui-record" => await UiRecord(window, cam, outDir, result),
                 "mock" => await Mock(cam, result),
+                "stop-test" => await StopTest(cam, outDir, result),
                 _ => throw new Exception($"unknown --auto-run {mode}")
             };
             _stopMemory = true;
@@ -320,7 +324,7 @@ public static class SampleAutomation
 
     static async Task Configure(AppCamera cam, string mode)
     {
-        var capture = Arg("--capture") ?? (mode == "record" ? "video" : null);
+        var capture = Arg("--capture") ?? (mode is "record" or "stop-test" ? "video" : null);
         var shader = Arg("--shader");
         var gpu = Arg("--gpu");
         var audio = Arg("--audio");
@@ -590,6 +594,155 @@ public static class SampleAutomation
         }
         return abort || copy != null ? 0 : 1;
     }
+
+    /// <summary>
+    /// Stop pressed N ms after start, also while the recorder is still starting. With --pre-record the live recording is the
+    /// one that is stopped early. Each recording must end cleanly: no failure event, recording flags off, not busy, and the
+    /// camera ready for the next one. The microphone must deliver no more sound than time has passed: more means that the
+    /// capture of an earlier recording still runs and writes into this one.
+    /// </summary>
+    static async Task<int> StopTest(AppCamera cam, string outDir, StringBuilder result)
+    {
+        var delays = (Arg("--stop-after") ?? "0,50,200,500,1000,1500").Split(',').Select(x => x.Split('/').Select(int.Parse).ToArray()).ToArray();
+        var repeat = int.Parse(Arg("--repeat") ?? "1");
+        var pre = double.Parse(Arg("--pre-record") ?? "0", CultureInfo.InvariantCulture);
+        var abort = (Arg("--stop") ?? "stop").Equals("abort", StringComparison.OrdinalIgnoreCase);
+        int clips = 0, silent = 0, failed = 0, stuck = 0;
+        double soundSeconds = 0;
+        cam.AudioSampleAvailable += (data, rate, bits, channels) =>
+        {
+            if (cam.IsRecording)
+                soundSeconds += data.Length / (rate * channels * bits / 8.0);
+        };
+
+        for (var round = 0; round < repeat; round++)
+        {
+            foreach (var plan in delays)
+            {
+                var delay = plan[0];
+                var videos = new List<CapturedVideo>();
+                var errors = new List<Exception>();
+                EventHandler<CapturedVideo> onSuccess = (_, video) => videos.Add(video);
+                EventHandler<Exception> onFailed = (_, e) => errors.Add(e);
+                cam.RecordingSuccess += onSuccess;
+                cam.RecordingFailed += onFailed;
+
+                if (pre > 0)
+                {
+                    await OnMain(() =>
+                    {
+                        cam.EnablePreRecording = true;
+                        cam.PreRecordDuration = TimeSpan.FromSeconds(pre);
+                    });
+                    await Task.Run(() => cam.StartVideoRecording());
+                    await Task.Delay(TimeSpan.FromSeconds(pre + 1));
+                }
+
+                soundSeconds = 0;
+                var t = Stopwatch.StartNew();
+                long startMs = 0, stopMs = 0;
+                var start = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await cam.StartVideoRecording();
+                    }
+                    finally
+                    {
+                        startMs = t.ElapsedMilliseconds;
+                    }
+                });
+                if (plan.Length == 3)
+                {
+                    await Task.Delay(plan[1]);
+                    await cam.PauseVideoRecording();
+                    var paused = cam.IsRecordingPaused;
+                    await Task.Delay(plan[2]);
+                    await cam.ResumeVideoRecording();
+                    Log($"PAUSE after {plan[1]} ms for {plan[2]} ms: paused={paused} resumed={!cam.IsRecordingPaused}");
+                    await Task.Delay(delay - plan[1]);
+                }
+                else
+                {
+                    await Task.Delay(delay);
+                }
+                while (!cam.IsRecording && !start.IsCompleted)
+                    await Task.Delay(1); // a user can only press stop once the app shows a recording
+                var extraSound = soundSeconds - t.Elapsed.TotalSeconds;
+                var stop = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await cam.StopVideoRecording(abort);
+                    }
+                    finally
+                    {
+                        stopMs = t.ElapsedMilliseconds;
+                    }
+                });
+                var both = Task.WhenAll(start, stop).ContinueWith(_ => { });
+                if (await Task.WhenAny(both, Task.Delay(20000)) != both)
+                {
+                    // what every thread waits for, taken while it still waits; then see whether the stop ends after all
+                    Log($"STILL STOPPING after 20 s, dump: {WriteDump(Path.Combine(outDir, $"stop-{delay}-{DateTime.Now:HHmmss}.dmp"))}");
+                    await Task.WhenAny(both, Task.Delay(60000));
+                    Log($"late end: returned={both.IsCompleted} after {t.ElapsedMilliseconds} ms");
+                    return Fail("the stop took more than 20 s");
+                }
+                await Task.Delay(500);
+                cam.RecordingSuccess -= onSuccess;
+                cam.RecordingFailed -= onFailed;
+
+                var unclean = !start.IsCompleted || !stop.IsCompleted || cam.IsRecording || cam.IsPreRecording || cam.IsBusy;
+                var file = "none";
+                if (videos.Count > 0 && File.Exists(videos[0].FilePath))
+                {
+                    file = Path.Combine(outDir, $"stop-{delay}-{DateTime.Now:HHmmssfff}.mp4");
+                    File.Move(videos[0].FilePath, file, true);
+                }
+                if (unclean)
+                    stuck++;
+                if (errors.Count > 0 || start.IsFaulted || stop.IsFaulted)
+                    failed++;
+                else if (videos.Count > 0)
+                    clips++;
+                else
+                    silent++;
+                Log($"STOP after {delay} ms: startReturned={startMs} stopReturned={stopMs} success={videos.Count} failed={errors.Count} startError={start.Exception?.InnerException?.GetType().Name ?? "no"} stopError={stop.Exception?.InnerException?.GetType().Name ?? "no"} unclean={unclean} file={file}");
+                foreach (var e in errors)
+                    Log("RecordingFailed " + e);
+                if (unclean)
+                    return Fail("recording state left behind");
+                if (extraSound > 0.3)
+                    return Fail($"{extraSound:0.0} s more sound than time: two microphone captures at once");
+                if (!await WaitFrames(10, 10))
+                    return Fail("no preview after the stop");
+            }
+        }
+
+        result.Append($" mode=stop-test clips={clips} noClip={silent} failed={failed} unclean={stuck}");
+        return failed + stuck == 0 ? 0 : 1;
+
+        int Fail(string why)
+        {
+            result.Append($" mode=stop-test clips={clips} noClip={silent} failed={failed} unclean={stuck} error=\"{why}\"");
+            return 1;
+        }
+    }
+
+    /// <summary>
+    /// A dump of this process with all thread stacks and the managed heap. It contains camera pictures and sound: keep it local.
+    /// </summary>
+    static string WriteDump(string path)
+    {
+        using var file = File.Create(path);
+        using var process = Process.GetCurrentProcess();
+        const int threadInfoAndHeap = 0x1000 | 0x20 | 0x4 | 0x200; // MINIDUMP_TYPE: thread info, unloaded modules, handles, private memory
+        return MiniDumpWriteDump(process.Handle, process.Id, file.SafeFileHandle, threadInfoAndHeap, 0, 0, 0) ? path : "failed";
+    }
+
+    [DllImport("dbghelp.dll", SetLastError = true)]
+    static extern bool MiniDumpWriteDump(nint process, int processId, Microsoft.Win32.SafeHandles.SafeFileHandle file, int type, nint exception, nint user, nint callback);
 
     static async Task<int> Preview(AppCamera cam, StringBuilder result)
     {
@@ -957,13 +1110,15 @@ public static class SampleAutomation
 
     /// <summary>
     /// Disposes the camera control while a start runs (--dispose-during start: a capture-mode restart, then the dispose
-    /// after a random 0-300 ms) or 2 s into a recording (--dispose-during recording). Passes when the process survives,
-    /// no error is raised and the camera device is free afterwards (it can be opened exclusively).
+    /// after a random 0-300 ms), 2 s into a recording (--dispose-during recording) or while a recording starts
+    /// (--dispose-during recording-start, --dispose-after N ms). Passes when the process survives, no error is raised, the
+    /// camera device is free afterwards (it can be opened exclusively) and no microphone session of this process is still running.
     /// </summary>
     static async Task<int> DisposeTest(AppCamera cam, StringBuilder result)
     {
         var during = Arg("--dispose-during") ?? "start";
         var errors = 0;
+        Task start = Task.CompletedTask;
         cam.OnError += (_, _) => Interlocked.Increment(ref errors);
         var deviceIds = (await MainThread.InvokeOnMainThreadAsync(() => cam.GetAvailableCamerasAsync()))?.Select(c => c.Id).ToList() ?? [];
         if (during == "recording")
@@ -971,6 +1126,15 @@ public static class SampleAutomation
             await Task.Run(() => cam.StartVideoRecording());
             Log($"recording, IsRecording={cam.IsRecording}");
             await Task.Delay(2000);
+            Log($"microphone used while recording: {MicrophoneSessions.Running()}");
+        }
+        else if (during == "recording-start")
+        {
+            start = Task.Run(() => cam.StartVideoRecording());
+            while (!cam.IsRecording && !start.IsCompleted)
+                await Task.Delay(1);
+            await Task.Delay(int.Parse(Arg("--dispose-after") ?? "0"));
+            Log($"start returned before the dispose: {start.IsCompleted}");
         }
         else
         {
@@ -984,6 +1148,8 @@ public static class SampleAutomation
             cam.Dispose();
         });
         await Task.Delay(3000);
+        Log($"start: {start.Status} {start.Exception?.InnerException?.GetType().Name}");
+        var microphones = MicrophoneSessions.Running();
 
         // every camera must be free: an exclusive open succeeds only when nobody holds the device
         var free = deviceIds.Count > 0 ? "yes" : "no:no camera listed";
@@ -1013,8 +1179,8 @@ public static class SampleAutomation
             File.Move(file, target, true);
             Log($"recording file left by the dispose: {target} ({new FileInfo(target).Length} bytes)");
         }
-        result.Append($" mode=dispose-test during={during} errors={errors} deviceFree={free} files={leftovers.Count}");
-        return errors == 0 && free == "yes" ? 0 : 1;
+        result.Append($" mode=dispose-test during={during} errors={errors} deviceFree={free} microphoneSessions={microphones} files={leftovers.Count}");
+        return errors == 0 && free == "yes" && microphones == 0 ? 0 : 1;
     }
 
     /// <summary>

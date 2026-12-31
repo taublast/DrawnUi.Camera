@@ -22,6 +22,7 @@ internal sealed unsafe class GpuRecorder : IDisposable
     readonly Thread _thread;
     readonly ConcurrentQueue<Action> _jobs = new();
     readonly AutoResetEvent _wake = new(false);
+    readonly ManualResetEventSlim _closed = new(); // everything but the bare device is released
     volatile bool _stop;
     int _threadId;
 
@@ -715,20 +716,24 @@ internal sealed unsafe class GpuRecorder : IDisposable
         _width = _height = 0;
     }
 
+    /// <summary>
+    /// Ends the frame being composed and releases everything the recorder shares with the camera, the encoder and the UI.
+    /// The device itself is released on the recorder thread without anyone waiting: the graphics driver joins its own
+    /// low priority threads there, which takes many seconds when the CPU is fully loaded.
+    /// </summary>
     public void Dispose()
     {
         if (_thread.IsAlive)
         {
             _jobs.Enqueue(Teardown);
             _stop = true;
-            _wake.Set();
-            _thread.Join(10000);
+            _wake.Set(); // not disposed here: the thread may still look at it on its way out
+            _closed.Wait(10000);
         }
         else
         {
             Teardown();
         }
-        _wake.Dispose();
     }
 
     void Teardown()
@@ -773,6 +778,7 @@ internal sealed unsafe class GpuRecorder : IDisposable
             _context->Release();
         }
         _context = null;
+        _closed.Set();
         if (_device != null)
             _device->Release();
         _device = null;

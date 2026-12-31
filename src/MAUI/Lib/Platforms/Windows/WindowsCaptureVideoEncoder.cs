@@ -43,8 +43,14 @@ public class WindowsCaptureVideoEncoder : ICaptureVideoEncoder
     private long _totalFrameCount; // Track total frames processed
     private CircularAudioBuffer _audioBuffer;
     private Guid _selectedAudioCodecGuid = Guid.Empty;
+    private volatile bool _hasAudio;
 
     public bool SupportsAudio => true;
+
+    /// <summary>
+    /// False when nothing reached the file: stopped before the first frame (audio-only: before the first sound).
+    /// </summary>
+    internal bool HasContent => AudioOnly ? _hasAudio : EncodedFrameCount > 0;
 
     /// <summary>
     /// Returns true if audio encoding was successfully initialized.
@@ -75,6 +81,7 @@ public class WindowsCaptureVideoEncoder : ICaptureVideoEncoder
         try
         {
             WriteAudioSampleSync(sample.Data, sample.TimestampNs);
+            _hasAudio = true;
         }
         catch (Exception ex)
         {
@@ -283,7 +290,7 @@ public class WindowsCaptureVideoEncoder : ICaptureVideoEncoder
     }
 
     /// <summary>Wall time spent paused in this recording, the current pause included.</summary>
-    private TimeSpan PausedSoFar
+    internal TimeSpan PausedSoFar
     {
         get
         {
@@ -637,32 +644,40 @@ public class WindowsCaptureVideoEncoder : ICaptureVideoEncoder
     public IDisposable BeginFrame(TimeSpan timestamp, out SKCanvas canvas, out SKImageInfo info)
     {
         _frameGate.Wait();
-        lock (_frameLock)
+        try
         {
-            _pendingTimestamp = timestamp;
-
-            if (_gpu != null)
+            lock (_frameLock)
             {
-                canvas = _isRecording ? _gpu.BeginFrame(_width, _height) : null;
-                info = new SKImageInfo(_width, _height, SKColorType.Bgra8888, SKAlphaType.Premul);
+                _pendingTimestamp = timestamp;
+
+                if (_gpu != null)
+                {
+                    canvas = _isRecording ? _gpu.BeginFrame(_width, _height) : null;
+                    info = new SKImageInfo(_width, _height, SKColorType.Bgra8888, SKAlphaType.Premul);
+                    return new FrameScope(_frameGate);
+                }
+
+                EnsureGpuSurfaceLocked();
+
+                if (_gpuSurface != null)
+                {
+                    canvas = _gpuSurface.Canvas;
+                    canvas.Clear(SKColors.Transparent);
+                }
+                else
+                {
+                    canvas = null;
+                }
+
+                info = _gpuInfo;
+
                 return new FrameScope(_frameGate);
             }
-
-            EnsureGpuSurfaceLocked();
-
-            if (_gpuSurface != null)
-            {
-                canvas = _gpuSurface.Canvas;
-                canvas.Clear(SKColors.Transparent);
-            }
-            else
-            {
-                canvas = null;
-            }
-
-            info = _gpuInfo;
-
-            return new FrameScope(_frameGate);
+        }
+        catch
+        {
+            _frameGate.Release(); // no scope to do it: the next frame and the stop would wait forever
+            throw;
         }
     }
 

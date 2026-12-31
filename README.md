@@ -35,6 +35,7 @@ Read the [blog article](https://taublast.github.io/posts/VideoRecording) about t
  * `StartVideoRecording()` called right after a settings change (`CaptureMode`, `Facing`, a format) starts the clip as soon as the camera is back with the new settings. `IsRecording` turns true at that moment.
  * `PauseVideoRecording()` and `ResumeVideoRecording()` work from the first moment, also while a recording is still starting.
  * `TakePicture()` works as soon as `State` is `On`, on iPhone, Mac and Android: the photo is taken with the camera's first picture.
+ * iPhone and Mac: stable camera and mode switches while preview is on screen.
  * Android: every photo carries its own ISO, exposure time, aperture and focal length.
  * Android: the preview keeps running through long series of clips, also when the app holds on to preview pictures.
  * Android: `TryGetRgba` reads small pictures for AI models safely while a recording starts.

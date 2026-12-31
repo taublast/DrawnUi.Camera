@@ -108,16 +108,66 @@ public partial class SkiaCamera : SkiaControl
     /// </summary>
     public Task ResumeVideoRecording() => SetRecordingPausedAsync(false);
 
+    // the StartVideoRecording call in progress, null when none
+    private TaskCompletionSource _recordingStart;
+
+    // what the last PauseVideoRecording / ResumeVideoRecording asked for
+    private volatile bool _pauseWanted;
+
+    private async Task TrackRecordingStart(Func<Task> start)
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (Interlocked.CompareExchange(ref _recordingStart, started, null) != null)
+        {
+            await start(); // a second call while the first one is starting
+            return;
+        }
+
+        try
+        {
+            await start();
+        }
+        finally
+        {
+            Volatile.Write(ref _recordingStart, null);
+            started.SetResult();
+        }
+    }
+
     private async Task SetRecordingPausedAsync(bool paused)
     {
         // live recording only: pre-recording keeps its own behaviour
-        if (!IsRecording || IsPreRecording || IsRecordingPaused == paused)
+        if (IsPreRecording)
+            return;
+
+        _pauseWanted = paused;
+
+        // pressed while the recording is still starting: it applies as soon as the recording can take it
+
+#if WINDOWS
+
+        // the platform part waits for the encoder itself and applies the pause from the press
+        while (!IsRecording && Volatile.Read(ref _recordingStart) != null)
+            await Task.Delay(5);
+
+#else
+
+        await (Volatile.Read(ref _recordingStart)?.Task ?? Task.CompletedTask);
+
+#endif
+
+        if (!IsRecording || IsPreRecording || IsRecordingPaused == paused || _pauseWanted != paused)
             return;
 
         await SetRecordingPausedPlatform(paused);
 
-        if (IsRecording)
-            SetIsRecordingPaused(paused);
+        if (!IsRecording)
+            return;
+
+        SetIsRecordingPaused(paused);
+
+        if (_pauseWanted != paused) // the opposite was pressed meanwhile
+            await SetRecordingPausedAsync(!paused);
     }
 
     private partial Task SetRecordingPausedPlatform(bool paused);
@@ -1303,6 +1353,20 @@ public partial class SkiaCamera : SkiaControl
             // Camera is no longer On - stop preview audio
             StopPreviewAudioCapture();
         }
+
+#if IOS || MACCATALYST
+
+        // the camera is back with its first exposed picture (OnCameraPictureLive), not yet with State On
+        if (state == HardwareState.On && _restarting && _mockBitmap != null)
+            EndRestart();
+
+#else
+
+        if (state == HardwareState.On && _restarting)
+            EndRestart();
+
+#endif
+
     }
 
 
@@ -1488,28 +1552,80 @@ public partial class SkiaCamera : SkiaControl
         // Cancel any pending restart (resets the 500ms settling period)
         ClearInternalCache();
         _restartDebounceTimer?.Dispose();
-
+        _restarting = false; // the camera coming back from an earlier restart does not end this one
+        Interlocked.CompareExchange(ref _restartDone, new(TaskCreationOptions.RunContinuationsAsynchronously), null);
 
         // Schedule restart after 500ms of no property changes
         // If another property change happens before this fires, it will cancel and reschedule again
-        _restartDebounceTimer = new System.Threading.Timer(_ =>
+        System.Threading.Timer timer = null;
+        timer = new System.Threading.Timer(_ =>
         {
             try
             {
                 Debug.WriteLine($"[SkiaCamera] Settings settled, restarting camera");
+                _restarting = true;
                 StopInternal(true);
                 StartWithPermissionsInternal();
             }
             catch (Exception ex)
             {
                 Debug.WriteLine($"[SkiaCamera] Debounced restart failed: {ex.Message}");
+                EndRestart();
             }
             finally
             {
-                _restartDebounceTimer?.Dispose();
-                _restartDebounceTimer = null;
+                // a setting changed during this restart has a timer of its own by now: that one stays
+                timer?.Dispose();
+                Interlocked.CompareExchange(ref _restartDebounceTimer, null, timer);
             }
         }, null, TimeSpan.FromMilliseconds(500), Timeout.InfiniteTimeSpan);
+        _restartDebounceTimer = timer;
+    }
+
+    // set from a settings change until the camera is back after the restart it causes
+    private TaskCompletionSource _restartDone;
+
+    // the restart runs: the next State On ends it, on iPhone and Mac the first exposed picture after it
+    private volatile bool _restarting;
+
+    // 1 while StartVideoRecording waits for a restart
+    private int _recordingWaits;
+
+#if IOS || MACCATALYST
+
+    /// <summary>Called on the camera thread once per camera start, when its picture is exposed.</summary>
+    internal void OnCameraPictureLive()
+    {
+        if (_restarting)
+            EndRestart();
+    }
+
+#endif
+
+    private void EndRestart()
+    {
+        _restarting = false;
+        Interlocked.Exchange(ref _restartDone, null)?.TrySetResult();
+    }
+
+    /// <summary>
+    /// A recording started right after a settings change (CaptureMode, Facing, a format) begins when the camera is back
+    /// with the new settings: the restart must not hit a running clip. False when the recording must not start: it was
+    /// stopped meanwhile, or another start waits already.
+    /// </summary>
+    private async Task<bool> WaitForPendingRestart()
+    {
+        var restart = Volatile.Read(ref _restartDone);
+        if (restart == null)
+            return true;
+
+        if (Interlocked.Exchange(ref _recordingWaits, 1) != 0)
+            return false;
+
+        Debug.WriteLine("[StartVideoRecording] Waiting for the camera to restart with its new settings");
+        await Task.WhenAny(restart.Task, Task.Delay(5000));
+
+        return Interlocked.Exchange(ref _recordingWaits, 0) != 0 && !IsBusy && !IsRecording;
     }
 
     #endregion
@@ -1568,6 +1684,8 @@ public partial class SkiaCamera : SkiaControl
     /// <returns>Async task</returns>
     public async Task StopVideoRecording(bool abort = false)
     {
+        Interlocked.Exchange(ref _recordingWaits, 0); // a recording that waits for a camera restart does not start
+
         if (IsBusy)
         {
             Debug.WriteLine($"[StopVideoRecording] IsBusy cannot stop");
@@ -1630,7 +1748,7 @@ public partial class SkiaCamera : SkiaControl
 #if ONPLATFORM
             try
             {
-#if IOS || MACCATALYST
+#if IOS || MACCATALYST || WINDOWS
                 // a stop tapped while the recording is still starting (on workers) waits for its encoder
                 await WaitForRealtimeStart();
 #endif
@@ -1873,6 +1991,8 @@ public partial class SkiaCamera : SkiaControl
 
     private async Task StopInBackground()
     {
+        Interlocked.Exchange(ref _recordingWaits, 0); // a recording that waits for a camera restart does not start
+
         // the camera stops in the background: a video recording ends here and is saved, as in the system camera apps
         if (IsRecording && !IsRecordingAudioOnly)
         {
@@ -2050,6 +2170,7 @@ public partial class SkiaCamera : SkiaControl
                 }
                 else
                 {
+                    Interlocked.Exchange(ref control._recordingWaits, 0);
                     Debug.WriteLine("CAMERA TURNED OFF");
                 }
             });
@@ -2316,6 +2437,9 @@ public partial class SkiaCamera : SkiaControl
     public override void OnWillDisposeWithChildren()
     {
         OnWillDisposeWhileRecording();
+#if ANDROID
+        DropWarmRecorder();
+#endif
 
         base.OnWillDisposeWithChildren();
 
@@ -3890,9 +4014,19 @@ public partial class SkiaCamera : SkiaControl
         }
 #elif ANDROID
         // While recording on Android, mirror the composed encoder frames into the preview (no second camera feed)
-        if ((IsRecording || IsPreRecording) && UseRecordingFramesForPreview &&
-            _captureVideoEncoder is AndroidCaptureVideoEncoder droidEnc)
+        if (_previewSourceIsRecorder && _captureVideoEncoder is AndroidCaptureVideoEncoder droidEnc)
         {
+            // recording preview in hardware buffers: sampled on the GPU, no copy
+            var hardwareBuffers = droidEnc.HardwareBufferPreview;
+            if (hardwareBuffers != null && !hardwareBuffers.Disabled)
+            {
+                if (Superview != null && NativeControl is NativeCamera recordingCam)
+                {
+                    var gpuImage = recordingCam.TakeHardwareBufferImage(hardwareBuffers, Superview.GetGRContext());
+                    if (gpuImage != null || !hardwareBuffers.Disabled)
+                        return gpuImage;
+                }
+            }
             if (droidEnc.TryAcquirePreviewImage(out var img) && img != null)
                 return img; // renderer takes ownership and must dispose
             return null; // no fallback to raw preview during recording
@@ -3968,13 +4102,19 @@ public partial class SkiaCamera : SkiaControl
     {
         if (NativeControl != null && !FrameAquired)
         {
+            // decided once per frame: the source and the effects applied to it always agree
+            _previewSourceIsRecorder = IsPreviewFromRecordingFrames();
+
             //acquire latest image from camera
             var image = AquireFrameFromNative();
             if (image != null)
             {
                 FrameAquired = true;
+#if ANDROID
+                WarmUpRecorderIfIdle();
+#endif
 
-                var fromEncoder = UseRecordingFramesForPreview && (IsRecording || IsPreRecording);
+                var fromEncoder = _previewSourceIsRecorder;
                 if (fromEncoder != _previewFrameFromEncoder)
                 {
                     _previewFrameFromEncoder = fromEncoder;
@@ -3996,7 +4136,7 @@ public partial class SkiaCamera : SkiaControl
                 // Recording paths fire their own hook earlier (before ProcessFrame overlays) in
                 // CaptureFrameCore (Apple), ProcessGpuFrameOnThread (Android GPU), and
                 // PreviewCaptureSuccess (Windows) — so we skip here to avoid double-firing.
-                if (!(UseRecordingFramesForPreview && (IsRecording || IsPreRecording)))
+                if (!_previewSourceIsRecorder)
                 {
                     // GetPreviewImage returns an already-rotated SKImage, so the caller has
                     // no further rotation to apply — rotation hint is 0 per the new contract.
@@ -4031,7 +4171,26 @@ public partial class SkiaCamera : SkiaControl
     private bool ShouldApplyPreviewEffects()
     {
         return UseRealtimeVideoProcessing
-               && !(UseRecordingFramesForPreview && (IsRecording || IsPreRecording));
+               && !_previewSourceIsRecorder;
+    }
+
+    /// <summary>
+    /// True when the preview shows the recorder's composed frames (effects and overlay already in them).
+    /// Android: right after recording starts the camera preview keeps showing until the recorder's first frame,
+    /// and those frames get the preview effects as before recording.
+    /// </summary>
+    private bool _previewSourceIsRecorder;
+
+    private bool IsPreviewFromRecordingFrames()
+    {
+        if (!(UseRecordingFramesForPreview && (IsRecording || IsPreRecording)))
+            return false;
+#if ANDROID
+        if (_captureVideoEncoder is AndroidCaptureVideoEncoder droidEnc && !droidEnc.HasDeliveredPreview
+            && NativeControl is NativeCamera { IsGlPreviewRunning: true })
+            return false;
+#endif
+        return true;
     }
 
     private bool ShouldDrawPreviewDiagnostics()
@@ -4809,6 +4968,9 @@ public partial class SkiaCamera : SkiaControl
             return;
 
         System.Diagnostics.Debug.WriteLine($"[CAMERA] Stopping {Uid} {Tag}");
+#if ANDROID
+        DropWarmRecorder();
+#endif
 
         //_ = StopVideoRecording(true);
 

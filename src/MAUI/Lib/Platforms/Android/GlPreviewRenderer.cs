@@ -1,4 +1,4 @@
-#if ANDROID
+﻿#if ANDROID
 using Android.Opengl;
 using Android.Views;
 using Java.Nio;
@@ -91,9 +91,21 @@ namespace DrawnUi.Camera
         internal AhbPreview HardwareBuffers { get; private set; }
 
         /// <summary>
+        /// True while a consumer needs every frame as an image (recording fed from preview frames, when the encoder
+        /// has no GPU path): frames are then read back instead of going to <see cref="HardwareBuffers"/>.
+        /// </summary>
+        internal volatile bool NeedsFrameImages;
+
+        /// <summary>
         /// Fired on the GL thread when a frame is ready in <see cref="HardwareBuffers"/>.
         /// </summary>
         internal event Action HardwareBufferFrameReady;
+
+        /// <summary>
+        /// GL thread: a camera frame was skipped because the canvas holds every hardware buffer. Buffers come back only while
+        /// the canvas draws, so it has to be asked for a frame.
+        /// </summary>
+        internal event Action HardwareBuffersBusy;
 
         /// <summary>
         /// Number of preview frame hits to ignore after ResetPreviewBuffers().
@@ -108,6 +120,11 @@ namespace DrawnUi.Camera
         public Func<bool> ShouldGeneratePreviewFrame { get; set; }
 
         public bool IsInitialized => _initialized;
+
+        /// <summary>
+        /// True between Start and Stop.
+        /// </summary>
+        public bool IsRunning => _running;
         public int PreviewWidth => _previewWidth;
         public int PreviewHeight => _previewHeight;
 
@@ -221,7 +238,7 @@ namespace DrawnUi.Camera
                     {
                         SetupSourceFbo(cameraWidth, cameraHeight);
 
-                        var buffers = new AhbPreview(previewWidth, previewHeight);
+                        var buffers = new AhbPreview(previewWidth, previewHeight, 5);
                         if (buffers.InitGl())
                             HardwareBuffers = buffers;
                     }
@@ -500,11 +517,15 @@ namespace DrawnUi.Camera
             // the canvas samples the frame from a hardware buffer when it can: no readback
             var buffers = HardwareBuffers;
             int buffer = -1;
-            if (buffers != null && !buffers.Disabled)
+            if (buffers != null && !buffers.Disabled && !NeedsFrameImages)
             {
                 buffer = buffers.BeginWrite();
                 if (buffer < 0)
-                    return null; // the canvas still holds every buffer: skip this frame
+                {
+                    // the canvas still holds every buffer: skip this frame, the redraw brings them back
+                    HardwareBuffersBusy?.Invoke();
+                    return null;
+                }
             }
 
             GLES30.GlBindFramebuffer(GLES30.GlReadFramebuffer, _sourceFbo);

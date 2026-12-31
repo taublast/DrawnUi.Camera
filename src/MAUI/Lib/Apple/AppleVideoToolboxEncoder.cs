@@ -1791,30 +1791,33 @@ namespace DrawnUi.Camera
         {
             if (grContext == null) return null;
 
-            IMTLTexture texture;
-            int w, h;
+            // wrapped inside the lock: the image holds the texture itself from then on, before that a stop could free it
             lock (_previewRingLock)
             {
-                texture = _previewRingLatest;
-                w = _previewRingWidth;
-                h = _previewRingHeight;
-            }
-            if (texture == null || w <= 0 || h <= 0) return null;
+                var texture = _previewRingLatest;
+                var w = _previewRingWidth;
+                var h = _previewRingHeight;
+                if (texture == null || w <= 0 || h <= 0) return null;
 
-            try
-            {
-                var mtlInfo = new GRMtlTextureInfo(texture.Handle);
-                using var backendTex = new GRBackendTexture(w, h, false, mtlInfo);
-                var image = SKImage.FromTexture(grContext, backendTex, GRSurfaceOrigin.TopLeft, SKColorType.Bgra8888);
-                if (image != null)
-                    System.Threading.Interlocked.Exchange(ref _previewRequested, 1);
-                return image;
+                try
+                {
+                    var mtlInfo = new GRMtlTextureInfo(texture.Handle);
+                    using var backendTex = new GRBackendTexture(w, h, false, mtlInfo);
+                    var image = SKImage.FromTexture(grContext, backendTex, GRSurfaceOrigin.TopLeft, SKColorType.Bgra8888);
+                    if (image != null)
+                        System.Threading.Interlocked.Exchange(ref _previewRequested, 1);
+                    return image;
+                }
+                catch { return null; }
             }
-            catch { return null; }
         }
 
         private void DisposePreviewRing()
         {
+            // taken away from the paint thread before the textures are freed
+            lock (_previewRingLock)
+                _previewRingLatest = null;
+
             if (_previewRingTextures != null)
             {
                 for (int i = 0; i < _previewRingTextures.Length; i++)
@@ -1833,7 +1836,6 @@ namespace DrawnUi.Camera
                 }
                 _previewRingSurfaces = null;
             }
-            _previewRingLatest = null;
             _previewRingWidth = 0;
             _previewRingHeight = 0;
             _previewRingWriteIdx = 0;

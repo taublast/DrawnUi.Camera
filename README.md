@@ -34,6 +34,27 @@ Read the [blog article](https://taublast.github.io/posts/VideoRecording) about t
 
  * .NET 11: `DrawnUi.Maui.Camera` targets net11.0 for Android, iOS, Mac Catalyst and Windows, and `DrawnUi.Net.Camera` targets net11.0, next to .NET 10.
  * Built on DrawnUi 1.11.0.1. The packages target .NET 10 and .NET 11; .NET 9 apps keep the 1.10.9.15 camera packages.
+ * iPhone and Mac: a clip begins when you press the button, with sound and picture together from the first frame.
+ * iPhone: clips open with a correctly exposed picture, also right after switching between photo and video or between front and back camera.
+ * `StartVideoRecording()` called right after a settings change (`CaptureMode`, `Facing`, a format) starts the clip as soon as the camera is back with the new settings. `IsRecording` turns true at that moment.
+ * `PauseVideoRecording()` and `ResumeVideoRecording()` work from the first moment, also while a recording is still starting.
+ * `TakePicture()` works as soon as `State` is `On`, on iPhone, Mac and Android: the photo is taken with the camera's first picture.
+ * iPhone and Mac: stable camera and mode switches while preview is on screen.
+ * Android: every photo carries its own ISO, exposure time, aperture and focal length.
+ * Android: the preview keeps running through long series of clips, also when the app holds on to preview pictures.
+ * Android: `TryGetRgba` reads small pictures for AI models safely while a recording starts.
+ * Windows: recordings stop quickly, also on a busy PC, and sound stays in time clip after clip.
+
+## Previously 
+
+ * Android: videos record correctly with every audio preset.
+ * Android emulator: video recording works.
+ * Android: video starts recording right when you press the button.
+ * Android: filters show on the preview from first moment of recording.
+ * Android: recording starts and stops instantly.
+ * Android: smooth 25 fps video while recording.
+ * Android: sound and picture in sync from first second.
+ * The preview comes up live right after the first-launch permission prompts, also when the app asks for the permissions itself before turning the camera on. The camera never starts while the app is in the background. After updating, check your app's first launch: delays or extra `IsOn` calls added around the permission prompts are no longer needed.
  * Fixed a crash when the camera preview starts on iPhone and iPad.
  * Mac: the camera preview is live from the first frame.
  * Fixed camera orientation on iOS 27: preview, photos and videos come out upright.
@@ -47,9 +68,6 @@ Read the [blog article](https://taublast.github.io/posts/VideoRecording) about t
  * Pictures with EXIF orientation 5 or 7 (rotated and mirrored) turn the right way in `CapturedImage`.
  * A capture or video format without a size yet describes its aspect ratio as `0:0`.
  * `DrawnUi.Net.Camera` is built on DrawnUi.Net 1.10.9.1.
-
-## Previously 
-
  * iOS: the camera and a recording start without holding up the UI: the session, the audio engine and the video writer start on worker threads.
  * iOS: the camera restarts by itself when the system resets its media services, and the preview goes on.
  * iOS: the preview keeps running when a photo is taken right as the camera switches between photo and video.

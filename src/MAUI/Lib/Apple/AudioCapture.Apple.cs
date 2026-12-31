@@ -26,6 +26,18 @@ public class AudioCaptureApple : IAudioCapture
     public AudioBitDepth BitDepth { get; private set; }
     public CameraAudioMode AudioMode { get; set; } = CameraAudioMode.Default;
 
+    /// <summary>The input asked for in <see cref="StartAsync"/>, -1 = the system route.</summary>
+    internal int DeviceIndex { get; private set; } = -1;
+
+    private long _lastBufferNs;
+
+    /// <summary>
+    /// The engine runs and sound arrived within the last half second. iOS stops an engine by itself on a phone call
+    /// or a route change (headphones), <see cref="IsCapturing"/> stays true then.
+    /// </summary>
+    internal bool IsDelivering => _isCapturing && _audioEngine?.Running == true &&
+                                  GetCurrentTimeNs() - System.Threading.Interlocked.Read(ref _lastBufferNs) < 500_000_000;
+
     public event EventHandler<AudioSample> SampleAvailable;
 
     string _lastError;
@@ -195,6 +207,7 @@ public class AudioCaptureApple : IAudioCapture
                 SampleRate = sampleRate;
                 Channels = channels;
                 BitDepth = bitDepth;
+                DeviceIndex = deviceIndex;
 
                 // Create audio engine
                 _audioEngine = new AVAudioEngine();
@@ -274,6 +287,7 @@ public class AudioCaptureApple : IAudioCapture
             // DO NOT use when.SampleTime - it's a running sample counter that doesn't reset
             // between recordings and will cause massive timestamp misalignment
             long timestampNs = GetCurrentTimeNs();
+            System.Threading.Interlocked.Exchange(ref _lastBufferNs, timestampNs);
 
             // Convert float samples to 16-bit PCM
             // AVAudioEngine always provides float data

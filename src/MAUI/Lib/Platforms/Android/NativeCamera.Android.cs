@@ -663,13 +663,22 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
         FormsControl.UpdatePreview();
     }
 
+    void OnHardwareBuffersBusy()
+    {
+        FormsControl.UpdatePreview();
+    }
+
     /// <summary>
     /// Canvas render thread: the newest preview frame as an image on the canvas's GRContext, sampled from its hardware
     /// buffer without a copy. Null when there is no new frame, or the preview is read back instead (<see cref="GetPreviewImage"/>).
     /// </summary>
-    internal SKImage GetPreviewImageGpu(GRContext context)
+    internal SKImage GetPreviewImageGpu(GRContext context) => TakeHardwareBufferImage(_glPreviewRenderer?.HardwareBuffers, context);
+
+    /// <summary>
+    /// Canvas render thread: the newest frame of the given hardware buffers as an image on the canvas's GRContext.
+    /// </summary>
+    internal SKImage TakeHardwareBufferImage(AhbPreview buffers, GRContext context)
     {
-        var buffers = _glPreviewRenderer?.HardwareBuffers;
         if (buffers == null || buffers.Disabled || context == null)
             return null;
 
@@ -971,6 +980,63 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
 
     // GPU camera path: SurfaceTexture surface for zero-copy frame capture
     private Surface _gpuCameraSurface;
+
+    // Video mode: a detached SurfaceTexture kept in the preview session as a second output at the
+    // recording size, so recording starts and stops by switching the repeating request instead of
+    // rebuilding the session (a rebuild stops the stream for ~0.5 s).
+    private SurfaceTexture _standbyVideoTexture;
+    private Surface _standbyVideoSurface;
+    private int _standbyVideoWidth, _standbyVideoHeight;
+    private bool _sessionHasStandbyVideo;
+
+    /// <summary>
+    /// Detached SurfaceTexture that the current preview session already streams to (untargeted) in video mode,
+    /// or null. A recording encoder attaches it to its own GL context instead of creating a new camera surface.
+    /// </summary>
+    public SurfaceTexture StandbyVideoTexture => _sessionHasStandbyVideo ? _standbyVideoTexture : null;
+
+    /// <summary>
+    /// Camera output surface of <see cref="StandbyVideoTexture"/>, or null.
+    /// </summary>
+    public Surface StandbyVideoSurface => _sessionHasStandbyVideo ? _standbyVideoSurface : null;
+
+    void EnsureStandbyVideoSurface()
+    {
+        bool wanted = _useGlPreview
+                      && FormsControl?.CaptureMode == CaptureModeType.Video
+                      && Android.OS.Build.VERSION.SdkInt >= Android.OS.BuildVersionCodes.O;
+        int w = 0, h = 0;
+        if (wanted)
+        {
+            var format = GetCurrentVideoFormat();
+            w = format?.Width ?? 0;
+            h = format?.Height ?? 0;
+            wanted = w > 0 && h > 0;
+        }
+
+        if (_standbyVideoTexture != null && (!wanted || w != _standbyVideoWidth || h != _standbyVideoHeight))
+            ReleaseStandbyVideoSurface();
+
+        if (wanted && _standbyVideoTexture == null)
+        {
+            _standbyVideoTexture = new SurfaceTexture(false); // created detached, attached by the encoder
+            _standbyVideoTexture.SetDefaultBufferSize(w, h);
+            _standbyVideoSurface = new Surface(_standbyVideoTexture);
+            _standbyVideoWidth = w;
+            _standbyVideoHeight = h;
+        }
+    }
+
+    void ReleaseStandbyVideoSurface()
+    {
+        _sessionHasStandbyVideo = false;
+        _standbyVideoSurface?.Release();
+        _standbyVideoSurface?.Dispose();
+        _standbyVideoSurface = null;
+        _standbyVideoTexture?.Release();
+        _standbyVideoTexture?.Dispose();
+        _standbyVideoTexture = null;
+    }
     private bool _useGpuCameraPath;
     public bool IsGpuCameraPathActive => _useGpuCameraPath && _gpuCameraSurface != null;
 
@@ -1461,6 +1527,7 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
                                 // Wire preview delivery
                                 _glPreviewRenderer.PreviewFrameReady += OnGlPreviewFrameReady;
                                 _glPreviewRenderer.HardwareBufferFrameReady += OnHardwareBufferFrameReady;
+                                _glPreviewRenderer.HardwareBuffersBusy += OnHardwareBuffersBusy;
 
                                 Debug.WriteLine($"[NativeCamera] GPU preview enabled: {PreviewWidth}x{PreviewHeight} -> {gpw}x{gph}");
                             }
@@ -1543,6 +1610,7 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
                     // Wire preview delivery
                     _glPreviewRenderer.PreviewFrameReady += OnGlPreviewFrameReady;
                     _glPreviewRenderer.HardwareBufferFrameReady += OnHardwareBufferFrameReady;
+                    _glPreviewRenderer.HardwareBuffersBusy += OnHardwareBuffersBusy;
 
                     Debug.WriteLine($"[NativeCamera] GPU preview enabled: {PreviewWidth}x{PreviewHeight} -> {gpw}x{gph}");
 
@@ -1835,6 +1903,8 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
             mStateCallback = null;
             mCaptureCallback = null;
 
+            ReleaseStandbyVideoSurface();
+
             // Stop GPU preview renderer if active
             if (_glPreviewRenderer != null)
             {
@@ -1877,6 +1947,14 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
         {
             mCameraOpenCloseLock.Release();
             GC.Collect();
+        }
+
+        // a photo still on its way does not come any more
+        if (Volatile.Read(ref _photoPending) != 0)
+        {
+            mState = STATE_PREVIEW;
+            CapturingStill = false;
+            ReportPhotoFailed(null);
         }
     }
 
@@ -2244,10 +2322,34 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
         }
     }
 
+    // All three are used on the camera's background thread only
+    private bool _stillResultArrived;
+    private Metadata _stillMeta;
+    private ImageReader _stillImageWaiting;
+
+    /// <summary>
+    /// The capture result of the photo is here, null if the camera could not deliver it.
+    /// A picture that came before it is processed now.
+    /// </summary>
+    private void OnStillResult(Metadata meta)
+    {
+        _stillMeta = meta;
+        _stillResultArrived = true;
+
+        var reader = _stillImageWaiting;
+        _stillImageWaiting = null;
+        if (reader != null)
+            mCaptureCallback?.OnImageAvailable(reader);
+    }
+
     internal void DoActualStillCapture()
     {
         try
         {
+            _stillResultArrived = false;
+            _stillMeta = null;
+            _stillImageWaiting = null;
+
             var stillCaptureBuilder = mCameraDevice.CreateCaptureRequest(CameraTemplate.StillCapture);
             stillCaptureBuilder.AddTarget(mImageReaderPhoto.Surface);
 
@@ -2322,6 +2424,10 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
             var previewSurface = GetActivePreviewSurface();
 
             var surfaces = new List<Surface> { previewSurface };
+            EnsureStandbyVideoSurface();
+            _sessionHasStandbyVideo = _standbyVideoSurface != null;
+            if (_sessionHasStandbyVideo)
+                surfaces.Add(_standbyVideoSurface);
             // Never include the still-capture surface in the preview session.
             // Having a full-resolution ImageReader in the session forces the ISP to maintain
             // its full-res pipeline on every frame, throttling preview FPS to ~17fps even when
@@ -2355,11 +2461,16 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
             return;
         }
 
-        // Stop GL preview renderer — encoder takes over the camera stream
-        if (_useGlPreview && _glPreviewRenderer != null)
+        bool onStandby = !AndroidCameraProcessingFlags.UseLegacyDualStreamPreviewDuringRecording
+                         && _sessionHasStandbyVideo && CaptureSession != null
+                         && ReferenceEquals(gpuSurface, _standbyVideoSurface)
+                         && _useGlPreview && _glPreviewRenderer != null;
+
+        // Stop GL preview renderer — encoder takes over the camera stream.
+        // On the standby surface it keeps running until the encoder shows its first frame (CompleteGpuRecordingHandover).
+        if (!onStandby && _useGlPreview && _glPreviewRenderer != null)
         {
             _glPreviewRenderer.Stop();
-            System.Diagnostics.Debug.WriteLine("[NativeCamera] GL preview stopped for GPU camera session");
         }
 
         try
@@ -2438,6 +2549,18 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
                 Debug.WriteLine($"[NativeCamera GPU] Error setting FPS range: {ex.Message}");
             }
 
+            if (onStandby)
+            {
+                // the running session already streams to this surface: switch the request only,
+                // the preview surface stays a target until the encoder delivers its first preview frame
+                mPreviewRequestBuilder.AddTarget(_glPreviewRenderer.GetCameraOutputSurface());
+                SetPreviewOptions(mPreviewRequestBuilder);
+                mPreviewRequest = mPreviewRequestBuilder.Build();
+                CaptureSession.SetRepeatingRequest(mPreviewRequest, mCaptureCallback, mBackgroundHandler);
+                System.Diagnostics.Debug.WriteLine("[NativeCamera] GPU recording on the running session (standby surface)");
+                return;
+            }
+
             System.Diagnostics.Debug.WriteLine(
                 useDualStreamPreview
                     ? $"[NativeCamera] Creating GPU camera session with {surfaces.Count} surfaces — dual-stream test mode"
@@ -2458,6 +2581,71 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
     }
 
     /// <summary>
+    /// True while the GL preview renderer delivers camera frames.
+    /// </summary>
+    public bool IsGlPreviewRunning => _useGlPreview && _glPreviewRenderer != null && _glPreviewRenderer.IsRunning;
+
+    /// <summary>
+    /// Recording on the standby surface: once the encoder shows its first frame, the camera stops feeding
+    /// the preview surface and the GL preview stops (preview then comes from the recording, as on every path).
+    /// </summary>
+    public void CompleteGpuRecordingHandover()
+    {
+        lock (_handoverLock)
+        {
+            if (!_useGpuCameraPath || _glPreviewRenderer == null || !_glPreviewRenderer.IsRunning || CaptureSession == null)
+                return;
+            try
+            {
+                mPreviewRequestBuilder.RemoveTarget(_glPreviewRenderer.GetCameraOutputSurface());
+                mPreviewRequest = mPreviewRequestBuilder.Build();
+                CaptureSession.SetRepeatingRequest(mPreviewRequest, mCaptureCallback, mBackgroundHandler);
+            }
+            catch (Exception e)
+            {
+                Debug.WriteLine($"[NativeCamera] CompleteGpuRecordingHandover: {e.Message}");
+            }
+            _glPreviewRenderer.Stop();
+        }
+    }
+
+    readonly object _handoverLock = new();
+
+    bool RestorePreviewRequest()
+    {
+        try
+        {
+            var builder = mCameraDevice.CreateCaptureRequest(CameraTemplate.Preview);
+            ApplyPreviewVideoStabilization(builder);
+            if (mFlashSupported)
+            {
+                builder.Set(CaptureRequest.ControlAeMode, (int)ControlAEMode.On);
+                builder.Set(CaptureRequest.FlashMode, (int)(_isTorchOn ? Android.Hardware.Camera2.FlashMode.Torch : Android.Hardware.Camera2.FlashMode.Off));
+            }
+            try
+            {
+                var manager = (CameraManager)Platform.CurrentActivity.GetSystemService(Context.CameraService);
+                ApplyExposureFriendlyAeFpsRange(builder, manager.GetCameraCharacteristics(CameraId), 30, "NativeCamera Preview");
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"[NativeCamera] Error setting preview FPS range: {ex.Message}");
+            }
+            builder.AddTarget(_glPreviewRenderer.GetCameraOutputSurface());
+            SetPreviewOptions(builder);
+            mPreviewRequestBuilder = builder;
+            mPreviewRequest = builder.Build();
+            CaptureSession.SetRepeatingRequest(mPreviewRequest, mCaptureCallback, mBackgroundHandler);
+            return true;
+        }
+        catch (Exception e)
+        {
+            System.Diagnostics.Debug.WriteLine($"[NativeCamera] RestorePreviewRequest failed: {e.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Stop using GPU camera path and immediately create a new preview Camera2 session.
     /// Camera2 must always have a valid session with a valid surface — leaving it with a broken
     /// session (dead encoder surface) causes the device to error out.
@@ -2465,14 +2653,28 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
     /// </summary>
     public void StopGpuCameraSession()
     {
+        lock (_handoverLock)
+            StopGpuCameraSessionLocked();
+    }
+
+    void StopGpuCameraSessionLocked()
+    {
         if (!_useGpuCameraPath) return;
 
+        bool onStandby = ReferenceEquals(_gpuCameraSurface, _standbyVideoSurface) && _sessionHasStandbyVideo && CaptureSession != null;
         _useGpuCameraPath = false;
         _gpuCameraSurface = null;
 
-        // Immediately create new Camera2 session so the device doesn't sit with a broken session.
-        // Frames will go to the GL preview's SurfaceTexture (buffered until GL thread starts).
-        CreateCameraPreviewSession();
+        if (onStandby && _useGlPreview && _glPreviewRenderer != null && RestorePreviewRequest())
+        {
+            // same session: back to the preview request, no rebuild
+        }
+        else
+        {
+            // Immediately create new Camera2 session so the device doesn't sit with a broken session.
+            // Frames will go to the GL preview's SurfaceTexture (buffered until GL thread starts).
+            CreateCameraPreviewSession();
+        }
 
         if (_useGlPreview)
         {
@@ -2500,11 +2702,56 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
 
     public void TakePicture()
     {
-        CaptureStillImage();
+        var callback = mCaptureCallback;
+        if (callback == null || callback.Live)
+        {
+            CaptureStillImage();
+            return;
+        }
+
+        // the camera reports On while it still opens: the photo is taken with its first picture
+        Task.Run(async () =>
+        {
+            var from = System.Environment.TickCount64;
+            while (System.Environment.TickCount64 - from < 5000)
+            {
+                var current = mCaptureCallback;
+                if (current?.Live == true)
+                    break;
+
+                // a stop the app asked for ends the wait, a restart does not
+                if (current != callback && FormsControl?.IsOn != true)
+                    break;
+
+                await Task.Delay(10);
+            }
+
+            CaptureStillImage();
+        });
+    }
+
+    // 1 from the request to the camera until the photo or its failure is reported
+    private int _photoPending;
+
+    /// <summary>
+    /// Reports the failure of the photo in progress, once: TakePicture waits for it.
+    /// </summary>
+    private void ReportPhotoFailed(Exception e)
+    {
+        if (Interlocked.Exchange(ref _photoPending, 0) == 0)
+            return;
+
+        // while the camera closes, Android throws whatever it was busy with
+        if (e == null || CaptureSession == null || FormsControl?.IsOn == false)
+            e = new InvalidOperationException("the camera is off", e);
+
+        StillImageCaptureFailed?.Invoke(e);
     }
 
     private void CaptureStillImage()
     {
+        Volatile.Write(ref _photoPending, 1);
+
         try
         {
             mPreviewRequestBuilder.Set(CaptureRequest.ControlAfTrigger, (int)ControlAFTrigger.Start);
@@ -2517,7 +2764,7 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
             // camera off (no session) or closing: report it, or TakePicture never completes
             Trace.WriteLine(e);
             mState = STATE_PREVIEW;
-            StillImageCaptureFailed?.Invoke(e);
+            ReportPhotoFailed(e);
         }
     }
 
@@ -2580,7 +2827,7 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
 
     void OnCaptureError(Exception e)
     {
-        StillImageCaptureFailed(e);
+        ReportPhotoFailed(e);
 
         CapturingStill = false;
         StopCapturingStillImage();
@@ -2588,6 +2835,7 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
 
     void OnCaptureSuccess(CapturedImage result)
     {
+        Volatile.Write(ref _photoPending, 0);
         StillImageCaptureSuccess?.Invoke(result);
         CapturingStill = false;
         StopCapturingStillImage();
@@ -2787,7 +3035,21 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
 
     private string _SavedFilename;
 
-    public Action<CapturedImage> PreviewCaptureSuccess { get; set; }
+    /// <summary>
+    /// Receives every preview frame while recording without the GPU camera path; while set, the GPU preview reads
+    /// its frames back as images so this callback gets them.
+    /// </summary>
+    public Action<CapturedImage> PreviewCaptureSuccess
+    {
+        get => _previewCaptureSuccess;
+        set
+        {
+            _previewCaptureSuccess = value;
+            if (_glPreviewRenderer != null)
+                _glPreviewRenderer.NeedsFrameImages = value != null;
+        }
+    }
+    private Action<CapturedImage> _previewCaptureSuccess;
 
     public Action<CapturedImage> StillImageCaptureSuccess { get; set; }
 
@@ -2835,7 +3097,9 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
                     break;
             }
 
-            var meta = Reflection.Clone(FormsControl.CameraDevice.Meta);
+            // the photo's own values: the preview may have written newer ones into CameraDevice.Meta
+            var meta = Reflection.Clone(_stillMeta ?? FormsControl.CameraDevice.Meta);
+            meta.Orientation = FormsControl.CameraDevice.Meta.Orientation;
             var rotation = FormsControl.DeviceRotation;
             // For front camera, sensor rotation and device rotation subtract (not add).
             // ProcessImage already bakes SensorOrientation into pixels, so the remaining

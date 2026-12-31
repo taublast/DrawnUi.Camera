@@ -30,6 +30,20 @@ namespace DrawnUi.Camera
                 NativeCamera.FillMetadata(meta, result);
 
                 _camera.FormsControl.CameraDevice.Meta = meta;
+
+                _camera.OnStillResult(meta);
+            }
+
+            public override void OnCaptureFailed(CameraCaptureSession session, CaptureRequest request, CaptureFailure failure)
+            {
+                if (!failure.WasImageCaptured())
+                {
+                    _camera.OnCaptureError(new System.InvalidOperationException("the camera could not take the picture"));
+                    return;
+                }
+
+                // the picture still arrives without its result: it then takes the last known values
+                _camera.OnStillResult(null);
             }
         }
     }

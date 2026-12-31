@@ -106,6 +106,7 @@ public partial class SkiaCamera : SkiaControl
     /// </summary>
     partial void OnWillDisposeWhileRecording()
     {
+        _disposeRequested = true;
         if (!IsRecording && !IsPreRecording)
             return;
         try
@@ -119,6 +120,8 @@ public partial class SkiaCamera : SkiaControl
         }
     }
 
+    private volatile bool _disposeRequested; // set before the dispose closes the recording: a start in progress ends itself
+
     private async Task FinishRecordingForDisposeAsync()
     {
         _frameCaptureTimer?.Dispose();
@@ -128,13 +131,7 @@ public partial class SkiaCamera : SkiaControl
         await WaitForWindowsRecordingQueueAsync(dropPendingFrames: true); // the raster frame being composed ends first
         var encoder = Interlocked.Exchange(ref _captureVideoEncoder, null);
         StopGpuRecordingIfIdle(); // joins the GPU recorder thread: its frame being composed ends first
-        if (_audioCapture != null)
-        {
-            _audioCapture.SampleAvailable -= OnAudioSampleAvailable;
-            await _audioCapture.StopAsync();
-            _audioCapture.Dispose();
-            _audioCapture = null;
-        }
+        await StopRecordingAudioCaptureAsync();
         if (encoder != null)
         {
             await encoder.StopAsync(); // finalizes the file
@@ -828,9 +825,52 @@ public partial class SkiaCamera : SkiaControl
         return lastTimestamp;
     }
 
+    /// <summary>
+    /// Stops the recording's microphone capture. Every way a recording ends goes through here: a capture left running
+    /// keeps the microphone open and mixes its samples, with their own time base, into the next recordings.
+    /// </summary>
+    private async Task StopRecordingAudioCaptureAsync()
+    {
+        var capture = Interlocked.Exchange(ref _audioCapture, null);
+        if (capture == null)
+            return;
+
+        try
+        {
+            capture.SampleAvailable -= OnAudioSampleAvailable;
+            await capture.StopAsync();
+            capture.Dispose();
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[SkiaCamera.Windows] Audio stop error: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// The recording start in progress: a stop or abort that comes meanwhile waits for it.
+    /// </summary>
+    private Task _realtimeStart = Task.CompletedTask;
+
+    private DateTime _recordingRequested; // when the app was told that this recording runs, the encoder starts later
+    private TimeSpan _recordedFor;        // from there to the stop, without the pauses
+
+    /// <summary>
+    /// Called first by a stop: takes the length of the recording as the user made it, then lets a start still in progress
+    /// finish before anything is torn down.
+    /// </summary>
+    private async Task WaitForRealtimeStart()
+    {
+        var paused = (_captureVideoEncoder as WindowsCaptureVideoEncoder)?.PausedSoFar ?? TimeSpan.Zero;
+        _recordedFor = DateTime.Now - _recordingRequested - paused;
+        await _realtimeStart;
+    }
+
     private async Task StopRealtimeVideoProcessingInternal()
     {
-        if (_captureVideoEncoder.LiveRecordingDuration < TimeSpan.FromSeconds(1))
+        // a recording shorter than a second is discarded, as on Android; the time the encoder took to start counts as recorded
+        var recorded = _captureVideoEncoder.IsPreRecordingMode ? _captureVideoEncoder.LiveRecordingDuration : _recordedFor;
+        if (recorded < TimeSpan.FromSeconds(1))
         {
             await AbortRealtimeVideoProcessingInternal();
             return;
@@ -851,26 +891,7 @@ public partial class SkiaCamera : SkiaControl
             // Give any in-flight CaptureFrame calls time to complete
             await Task.Delay(50);
 
-            // Cleanup Audio
-            if (_audioCapture != null)
-            {
-                try
-                {
-                    _audioCapture.SampleAvailable -= OnAudioSampleAvailable;
-                    await _audioCapture.StopAsync();
-                    
-                    // Dispose AudioGraphCapture instance
-                    if (_audioCapture is AudioGraphCapture graphCapture)
-                    {
-                        graphCapture.Dispose();
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Debug.WriteLine($"[StopRealtimeVideoProcessing] Audio stop error: {ex.Message}");
-                }
-                _audioCapture = null;
-            }
+            await StopRecordingAudioCaptureAsync();
 
             _useWindowsPreviewDrivenCapture = false;
             // Clear frame callback
@@ -904,6 +925,25 @@ public partial class SkiaCamera : SkiaControl
             // Stop encoder and get result
             CapturedVideo capturedVideo = await encoder?.StopAsync();
             FinishRecordingReport(encoder);
+
+            var nothingRecorded = false;
+            if (encoder is WindowsCaptureVideoEncoder { IsPreRecordingMode: false, HasContent: false } && capturedVideo != null)
+            {
+                // stopped before the first frame was written: the encoder's file is not playable
+                TryDeleteFile(capturedVideo.FilePath);
+                if (!string.IsNullOrEmpty(_preRecordingFilePath) && File.Exists(_preRecordingFilePath))
+                {
+                    // the pre-recorded part is the whole clip
+                    File.Move(_preRecordingFilePath, capturedVideo.FilePath, true);
+                    capturedVideo.FileSizeBytes = new FileInfo(capturedVideo.FilePath).Length;
+                    capturedVideo.Duration = _preRecordingDurationTracked;
+                }
+                else
+                {
+                    capturedVideo = null;
+                    nothingRecorded = true;
+                }
+            }
 
             // iOS/Windows: Mux two files together (legacy approach)
             if (capturedVideo != null && !string.IsNullOrEmpty(_preRecordingFilePath) && File.Exists(_preRecordingFilePath))
@@ -952,6 +992,10 @@ public partial class SkiaCamera : SkiaControl
             {
                 OnRecordingSuccess(capturedVideo);
             }
+            else if (nothingRecorded)
+            {
+                RecordingFailed?.Invoke(this, new InvalidOperationException("The recording was stopped before its first frame was written"));
+            }
 
             // Update state and notify success
             SetIsRecordingVideo(false);
@@ -992,12 +1036,26 @@ public partial class SkiaCamera : SkiaControl
         }
     }
 
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            File.Delete(path);
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[SkiaCamera.Windows] Cannot delete {path}: {ex.Message}");
+        }
+    }
+
     private async Task AbortRealtimeVideoProcessingInternal()
     {
         ICaptureVideoEncoder encoder = null;
 
         try
         {
+            await StopRecordingAudioCaptureAsync();
+
             // CRITICAL: Stop frame capture timer FIRST before clearing encoder reference
             // This prevents race conditions where CaptureFrame is still executing
             _frameCaptureTimer?.Dispose();
@@ -1141,7 +1199,7 @@ public partial class SkiaCamera : SkiaControl
         SetSourceFrameDimensions(width, height);
 
         // CRITICAL: Initialize AudioGraph FIRST to get actual audio format for encoder configuration
-        if (EnableAudioRecording)
+        if (EnableAudioRecording && !_disposeRequested)
         {
             // Use AudioGraph for real-time mode (frame-by-frame control)
             _audioCapture = new AudioGraphCapture();
@@ -1191,10 +1249,17 @@ public partial class SkiaCamera : SkiaControl
             else
             {
                 Debug.WriteLine($"[StartRealtimeVideoProcessing] AudioGraph capture failed to start - proceeding without audio");
-                _audioCapture.SampleAvailable -= OnAudioSampleAvailable;
-                _audioCapture.Dispose();
-                _audioCapture = null;
+                await StopRecordingAudioCaptureAsync();
             }
+        }
+
+        if (_disposeRequested)
+        {
+            // the camera was disposed meanwhile: what this start opened after that is closed here, nobody else will
+            await StopRecordingAudioCaptureAsync();
+            Interlocked.Exchange(ref _captureVideoEncoder, null)?.Dispose();
+            StopGpuRecordingIfIdle();
+            return;
         }
 
         await _captureVideoEncoder.InitializeAsync(outputPath, width, height, fps, EnableAudioRecording && _audioCapture != null);
@@ -1211,10 +1276,7 @@ public partial class SkiaCamera : SkiaControl
         if (EnableAudioRecording && !audioEncodingEnabled && _audioCapture != null)
         {
             Debug.WriteLine($"[StartRealtimeVideoProcessing] Audio encoding failed to initialize - cleaning up audio capture");
-            _audioCapture.SampleAvailable -= OnAudioSampleAvailable;
-            await _audioCapture.StopAsync();
-            _audioCapture.Dispose();
-            _audioCapture = null;
+            await StopRecordingAudioCaptureAsync();
         }
 
         // CRITICAL: In pre-recording mode, do NOT call StartAsync during initialization
@@ -1337,9 +1399,32 @@ public partial class SkiaCamera : SkiaControl
     /// <returns>Async task</returns>
     public async Task StartVideoRecording()
     {
-        if (IsBusy)
+        if (IsBusy || IsRecording || Volatile.Read(ref _recordingWaits) != 0)
             return;
 
+        if (IsPreRecording)
+        {
+            // going live while the pre-recording is still starting: its encoder must be complete before it is replaced
+            await _realtimeStart;
+            if (IsBusy || IsRecording || !IsPreRecording)
+                return;
+        }
+
+        var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _realtimeStart = start.Task;
+        _recordingRequested = DateTime.Now;
+        try
+        {
+            await TrackRecordingStart(StartVideoRecordingCore);
+        }
+        finally
+        {
+            start.SetResult();
+        }
+    }
+
+    private async Task StartVideoRecordingCore()
+    {
         // Handle audio-only recording (EnableVideoRecording=false):
         // Use the normal video encoder path - it handles audio via AudioEncoderNative.dll.
         // Video H.264 stream is configured but no frames are fed; the resulting MP4 contains audio only.
@@ -1353,6 +1438,9 @@ public partial class SkiaCamera : SkiaControl
             await StartRealtimeVideoProcessing();
             return;
         }
+
+        if (!await WaitForPendingRestart())
+            return;
 
         Debug.WriteLine($"[StartVideoRecording] IsMainThread {MainThread.IsMainThread}, IsPreRecording={IsPreRecording}, IsRecording={IsRecording}");
 
@@ -1406,10 +1494,7 @@ public partial class SkiaCamera : SkiaControl
                 if (_audioCapture != null)
                 {
                     Debug.WriteLine("[StartVideoRecording] Stopping old audio capture for encoder swap");
-                    _audioCapture.SampleAvailable -= OnAudioSampleAvailable;
-                    await _audioCapture.StopAsync();
-                    _audioCapture.Dispose();
-                    _audioCapture = null;
+                    await StopRecordingAudioCaptureAsync();
                     Debug.WriteLine("[StartVideoRecording] Old audio capture disposed");
                 }
 
@@ -1504,6 +1589,7 @@ public partial class SkiaCamera : SkiaControl
             SetIsPreRecording(false);
             RecordingLockedRotation = -1; // Reset on error
             ClearPreRecordingBuffer();
+            await StopRecordingAudioCaptureAsync();
             Interlocked.Exchange(ref _captureVideoEncoder, null)?.Dispose(); // a failed start leaves no encoder (and no GPU recorder) behind
             StopGpuRecordingIfIdle();
             RecordingFailed?.Invoke(this, ex);
@@ -1545,65 +1631,98 @@ public partial class SkiaCamera : SkiaControl
     }
 
 
+    private readonly object _previewAudioLock = new();
+    private int _previewAudioToken; // changes with every start and stop: a start in flight sees that it is stale
+
     partial void StartPreviewAudioCapture()
     {
         // Start audio capture if either recording audio or audio monitoring is enabled
         if (_previewAudioCapture != null || (!EnableAudioRecording && !EnableAudioMonitoring))
             return;
 
+        var token = Interlocked.Increment(ref _previewAudioToken);
+
         Task.Run(async () =>
         {
-            if (!await _audioSemaphore.WaitAsync(1)) // Skip if busy processing
+            var semaphore = _audioSemaphore;
+            if (semaphore == null)
                 return;
 
             try
             {
-                StopPreviewAudioCapture();
+                await semaphore.WaitAsync(); // queue behind a start in flight: that one is stale now
+            }
+            catch (ObjectDisposedException)
+            {
+                return;
+            }
 
-                _previewAudioCapture = new AudioGraphCapture();
-                _previewAudioCapture.SampleAvailable += OnPreviewAudioSampleAvailable;
-                var started = await _previewAudioCapture.StartAsync(AudioSampleRate, AudioChannels, AudioBitDepth, AudioDeviceIndex);
+            AudioGraphCapture capture = null;
+            try
+            {
+                if (token != Volatile.Read(ref _previewAudioToken))
+                    return; // stopped or superseded before it began
+
+                capture = new AudioGraphCapture();
+                capture.SampleAvailable += OnPreviewAudioSampleAvailable;
+                var started = await capture.StartAsync(AudioSampleRate, AudioChannels, AudioBitDepth, AudioDeviceIndex);
                 if (!started)
-                {
                     Debug.WriteLine("[SkiaCamera.Windows] Preview audio capture failed to start");
-                    _previewAudioCapture.SampleAvailable -= OnPreviewAudioSampleAvailable;
-                    DisposeObject(_previewAudioCapture);
-                    _previewAudioCapture = null;
+
+                lock (_previewAudioLock)
+                {
+                    if (started && token == _previewAudioToken)
+                    {
+                        _previewAudioCapture = capture;
+                        capture = null; // in use
+                    }
                 }
             }
             catch (Exception ex)
             {
                 Debug.WriteLine($"[SkiaCamera.Windows] Preview audio capture error: {ex.Message}");
-                if (_previewAudioCapture != null)
-                {
-                    _previewAudioCapture.SampleAvailable -= OnPreviewAudioSampleAvailable;
-                    DisposeObject(_previewAudioCapture);
-                    _previewAudioCapture = null;
-                }
-                _ = Abort();
             }
             finally
             {
-                _audioSemaphore?.Release();
+                if (capture != null)
+                {
+                    // failed, or stopped while starting
+                    capture.SampleAvailable -= OnPreviewAudioSampleAvailable;
+                    capture.Dispose();
+                }
+
+                try
+                {
+                    semaphore.Release();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
             }
         });
     }
 
     partial void StopPreviewAudioCapture()
     {
-        if (_previewAudioCapture == null)
+        IAudioCapture kill;
+        lock (_previewAudioLock)
+        {
+            _previewAudioToken++;
+            kill = _previewAudioCapture;
+            _previewAudioCapture = null;
+        }
+
+        if (kill == null)
             return;
 
         try
         {
-            _previewAudioCapture.SampleAvailable -= OnPreviewAudioSampleAvailable;
-            var kill = _previewAudioCapture;
+            kill.SampleAvailable -= OnPreviewAudioSampleAvailable;
             _ = kill.StopAsync().ContinueWith(_ =>
             {
                 kill.Dispose();
             });
 
-            _previewAudioCapture = null;
             Debug.WriteLine("[SkiaCamera.Windows] Preview audio capture stopped");
         }
         catch (Exception ex)
@@ -1618,23 +1737,27 @@ public partial class SkiaCamera : SkiaControl
 
     private IAudioCapture _audioOnlyCapture;
 
-    private partial Task SetRecordingPausedPlatform(bool paused)
+    private async partial Task SetRecordingPausedPlatform(bool paused)
     {
+        // pressed while the recording is still starting: its encoder can take the pause only once it runs
+        var pressed = DateTime.Now;
+        await _realtimeStart;
+        if (!IsRecording)
+            return;
+
         if (_captureVideoEncoder is WindowsCaptureVideoEncoder encoder)
         {
             // the time base of the recording frames and of the audio: elapsed since the capture start
-            var now = DateTime.Now - _captureVideoStartTime;
+            var time = pressed - _captureVideoStartTime;
             if (paused)
-                encoder.Pause(now);
+                encoder.Pause(time);
             else
-                encoder.Resume(now);
-            return Task.CompletedTask;
+                encoder.Resume(time);
         }
-
-        if (NativeControl is NativeCamera native)
-            return native.SetRecordingPausedAsync(paused);
-
-        return Task.CompletedTask;
+        else if (NativeControl is NativeCamera native)
+        {
+            await native.SetRecordingPausedAsync(paused);
+        }
     }
 
     private partial void CreateAudioOnlyEncoder(out IAudioOnlyEncoder encoder)

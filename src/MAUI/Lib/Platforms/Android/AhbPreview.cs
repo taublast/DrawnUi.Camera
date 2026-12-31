@@ -14,36 +14,51 @@ namespace DrawnUi.Camera
     /// </summary>
     internal sealed unsafe class AhbPreview
     {
-        public const int Count = 3;
+        /// <summary>
+        /// Number of buffers: one written, one ready, one shown, and two for pictures the app's own drawing still holds
+        /// (a shader keeps the last picture it drew until it draws the next one).
+        /// </summary>
+        public readonly int Count;
 
         const int Free = 0, Writing = 1, Ready = 2, Displayed = 3;
 
         public readonly int Width, Height;
 
-        readonly IntPtr[] _buffers = new IntPtr[Count];
-        readonly int[] _state = new int[Count];
+        readonly IntPtr[] _buffers;
+        readonly int[] _state;
         int _latest = -1;
         volatile bool _disabled;
         volatile bool _disposed;
 
         // GL side (preview GL thread)
-        readonly int[] _tex = new int[Count];
-        readonly int[] _fbo = new int[Count];
-        readonly IntPtr[] _eglImages = new IntPtr[Count];
+        readonly int[] _tex;
+        readonly int[] _fbo;
+        readonly IntPtr[] _eglImages;
         IntPtr _eglDisplay;
         bool _fenceSync;
 
         // canvas side (render thread)
         IntPtr _vkDevice;
-        readonly ulong[] _vkImage = new ulong[Count];
-        readonly ulong[] _vkMemory = new ulong[Count];
+        readonly ulong[] _vkImage;
+        readonly ulong[] _vkMemory;
         IntPtr _glContext;
-        readonly int[] _canvasTex = new int[Count];
+        readonly int[] _canvasTex;
 
-        public AhbPreview(int width, int height)
+        public AhbPreview(int width, int height, int count)
         {
             Width = width;
             Height = height;
+            Count = count;
+            _buffers = new IntPtr[count];
+            _state = new int[count];
+            _tex = new int[count];
+            _fbo = new int[count];
+            _eglImages = new IntPtr[count];
+            _vkImage = new ulong[count];
+            _vkMemory = new ulong[count];
+            _canvasTex = new int[count];
+            _pendingSync = new IntPtr[count];
+            _pendingOrder = new long[count];
         }
 
         /// <summary>
@@ -187,7 +202,9 @@ namespace DrawnUi.Camera
         }
 
         /// <summary>
-        /// GL thread: a free buffer to render the next frame into, or -1 when the canvas still holds all of them.
+        /// GL thread: a buffer to render the next frame into, or -1 when the canvas still holds all of them.
+        /// With none free, the finished frame the canvas did not take is replaced: after a recording the canvas takes no
+        /// frame before a new one is written, so waiting for it to take the old one would never end.
         /// </summary>
         public int BeginWrite()
         {
@@ -196,6 +213,11 @@ namespace DrawnUi.Camera
                 if (Interlocked.CompareExchange(ref _state[i], Writing, Free) == Free)
                     return i;
             }
+
+            int waiting = Interlocked.Exchange(ref _latest, -1);
+            if (waiting >= 0 && Interlocked.CompareExchange(ref _state[waiting], Writing, Ready) == Ready)
+                return waiting;
+
             return -1;
         }
 
@@ -213,6 +235,86 @@ namespace DrawnUi.Camera
             var previous = Interlocked.Exchange(ref _latest, index);
             if (previous >= 0 && previous != index)
                 Interlocked.CompareExchange(ref _state[previous], Free, Ready);
+        }
+
+        readonly IntPtr[] _pendingSync;
+        readonly long[] _pendingOrder;
+        long _submitted;
+
+        /// <summary>
+        /// GL thread, after drawing into the buffer: hands it to the canvas once the GPU finished it, without waiting here.
+        /// Call <see cref="PublishFinished"/> on later frames. Without fence support it waits like <see cref="EndWrite"/>.
+        /// </summary>
+        public void SubmitWrite(int index)
+        {
+            var sync = CreateFence();
+            if (sync == IntPtr.Zero)
+            {
+                EndWrite(index);
+                return;
+            }
+            GLES20.GlFlush();
+            _pendingSync[index] = sync;
+            _pendingOrder[index] = ++_submitted;
+        }
+
+        /// <summary>
+        /// GL thread: publishes the newest submitted buffer the GPU finished (older finished ones are freed).
+        /// <paramref name="waitNs"/> = how long to wait for the newest submitted one, 0 = only check.
+        /// True when a new frame went to the canvas.
+        /// </summary>
+        public bool PublishFinished(ulong waitNs = 0)
+        {
+            var clientWait = (delegate* unmanaged<IntPtr, IntPtr, int, ulong, int>)eglGetProcAddress("eglClientWaitSyncKHR");
+            var destroySync = (delegate* unmanaged<IntPtr, IntPtr, int>)eglGetProcAddress("eglDestroySyncKHR");
+            if (clientWait == null || destroySync == null)
+                return false;
+
+            int last = -1;
+            for (int i = 0; i < Count; i++)
+                if (_pendingSync[i] != IntPtr.Zero && (last < 0 || _pendingOrder[i] > _pendingOrder[last]))
+                    last = i;
+
+            int newest = -1;
+            for (int i = 0; i < Count; i++)
+            {
+                if (_pendingSync[i] == IntPtr.Zero)
+                    continue;
+                if (clientWait(_eglDisplay, _pendingSync[i], 0, i == last ? waitNs : 0UL) != 0x30F6) // EGL_CONDITION_SATISFIED_KHR
+                    continue;
+                destroySync(_eglDisplay, _pendingSync[i]);
+                _pendingSync[i] = IntPtr.Zero;
+                if (newest < 0 || _pendingOrder[i] > _pendingOrder[newest])
+                {
+                    if (newest >= 0)
+                        Volatile.Write(ref _state[newest], Free);
+                    newest = i;
+                }
+                else
+                {
+                    Volatile.Write(ref _state[i], Free);
+                }
+            }
+
+            if (newest < 0)
+                return false;
+
+            Volatile.Write(ref _state[newest], Ready);
+            var previous = Interlocked.Exchange(ref _latest, newest);
+            if (previous >= 0 && previous != newest)
+                Interlocked.CompareExchange(ref _state[previous], Free, Ready);
+            return true;
+        }
+
+        IntPtr CreateFence()
+        {
+            if (!_fenceSync)
+                return IntPtr.Zero;
+            var createSync = (delegate* unmanaged<IntPtr, int, int*, IntPtr>)eglGetProcAddress("eglCreateSyncKHR");
+            if (createSync == null)
+                return IntPtr.Zero;
+            int* attribs = stackalloc int[] { EGL_NONE };
+            return createSync(_eglDisplay, 0x30F9, attribs); // EGL_SYNC_FENCE_KHR
         }
 
         /// <summary>
@@ -250,6 +352,14 @@ namespace DrawnUi.Camera
         public void ReleaseGl()
         {
             _disposed = true;
+
+            var destroyPending = (delegate* unmanaged<IntPtr, IntPtr, int>)eglGetProcAddress("eglDestroySyncKHR");
+            for (int i = 0; i < Count; i++)
+            {
+                if (_pendingSync[i] != IntPtr.Zero && destroyPending != null)
+                    destroyPending(_eglDisplay, _pendingSync[i]);
+                _pendingSync[i] = IntPtr.Zero;
+            }
 
             var destroyImage = (delegate* unmanaged<IntPtr, IntPtr, int>)eglGetProcAddress("eglDestroyImageKHR");
             for (int i = 0; i < Count; i++)

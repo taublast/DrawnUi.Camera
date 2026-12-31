@@ -104,8 +104,7 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
             }
 
             // Clean up Metal scaler
-            _metalScaler?.Dispose();
-            _metalScaler = null;
+            DisposeMetalScaler();
 
             // Clean up preview texture cache
             _previewTexture = null;
@@ -526,6 +525,82 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
 
     [System.Runtime.InteropServices.DllImport("/System/Library/Frameworks/CoreMedia.framework/CoreMedia")]
     static extern IntPtr CMSampleBufferGetImageBuffer(IntPtr sbuf);
+
+    [System.Runtime.InteropServices.DllImport("/System/Library/Frameworks/CoreVideo.framework/CoreVideo")]
+    static extern IntPtr CVPixelBufferGetIOSurface(IntPtr buffer);
+
+    [System.Runtime.InteropServices.DllImport("/System/Library/Frameworks/IOSurface.framework/IOSurface")]
+    static extern uint IOSurfaceGetID(IntPtr surface);
+
+    /// <summary>
+    /// iPhone: the surfaces wrapped since the camera started, one texture each. After a start the camera can write into
+    /// other surfaces before it settles on the first one: the preview and a recording follow the surface of the current
+    /// frame. Under <see cref="_lockPreviewTexture"/>.
+    /// </summary>
+    private readonly List<(uint Surface, IMTLTexture Texture)> _surfaceTextures = new(MaxSurfaceTextures);
+    private const int MaxSurfaceTextures = 8;
+    private uint _previewTextureSurface;
+
+    // frames since the camera started, counted up to LiveFrame: the first ones come before the exposure is set
+    private int _framesSinceStart;
+    private const int LiveFrame = 3;
+    private long _framesResetAt;
+
+    /// <summary>
+    /// The camera reports On before its first picture, and a photo asked for in that moment fails ("Cannot Record").
+    /// Waits for the first exposed picture, at most until 2 s after the start: a camera that sends no preview pictures
+    /// must not delay its photos. False when the camera was stopped meanwhile. Call it before _isCapturingStill is set,
+    /// no pictures are counted after that.
+    /// </summary>
+    private async Task<bool> WaitForLivePicture()
+    {
+        var generation = Volatile.Read(ref _lifecycleGeneration);
+
+        while (true)
+        {
+            // a stop the app asked for ends the wait; a restart (the first launch has one after the permission
+            // prompts) does not
+            if (generation != Volatile.Read(ref _lifecycleGeneration) && FormsControl?.IsOn != true)
+                return false;
+
+            var running = State == CameraProcessorState.Enabled;
+
+            if (running && Volatile.Read(ref _framesSinceStart) >= LiveFrame)
+                return true;
+
+            if (Environment.TickCount64 - Volatile.Read(ref _framesResetAt) >= 2000)
+                return running;
+
+            await Task.Delay(10);
+        }
+    }
+
+    /// <summary>
+    /// Points the preview texture at the surface this frame came in. False when that surface is not wrapped yet.
+    /// </summary>
+    private bool UseSurfaceTexture(uint surface)
+    {
+        if (surface == 0 || surface == _previewTextureSurface)
+            return true;
+
+        lock (_lockPreviewTexture)
+        {
+            foreach (var known in _surfaceTextures)
+            {
+                if (known.Surface == surface)
+                {
+                    _previewTexture = known.Texture;
+                    _previewTextureSurface = surface;
+                    return true;
+                }
+            }
+
+            if (_surfaceTextures.Count >= MaxSurfaceTextures)
+                _surfaceTextures.Clear(); // wrapped again when they come back; a reader keeps the texture it took
+
+            return false;
+        }
+    }
 
     public IMTLTexture PreviewTexture
     {
@@ -2199,6 +2274,12 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
         {
             try
             {
+                if (!await WaitForLivePicture())
+                {
+                    StillImageCaptureFailed?.Invoke(new InvalidOperationException("the camera is off"));
+                    return;
+                }
+
                 _isCapturingStill = true;
 
                 var status = await PHPhotoLibrary.RequestAuthorizationAsync(PHAccessLevel.ReadWrite);
@@ -2911,17 +2992,7 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
 
         // Reset Metal scaler so it is freshly initialized on next start
         // (avoids stale GPU resources after background/resume)
-        _metalScaler?.Dispose();
-        _metalScaler = null;
-
-        // Clear GPU preview texture — prevents stale Metal texture being wrapped
-        // by GetPreviewImageGpu until new frames arrive after restart
-        lock (_lockGpuPreview)
-        {
-            _gpuPreviewTexture = null;
-            _gpuPreviewWidth = 0;
-            _gpuPreviewHeight = 0;
-        }
+        DisposeMetalScaler();
 
         System.Diagnostics.Debug.WriteLine("[NativeCameraiOS] Frame processing thread stopped");
     }
@@ -2937,6 +3008,10 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
             _previewTexture = null;
             _previewTextureWidth = 0;
             _previewTextureHeight = 0;
+            _previewTextureSurface = 0;
+            _surfaceTextures.Clear();
+            _framesSinceStart = 0;
+        Volatile.Write(ref _framesResetAt, Environment.TickCount64);
         }
         // Flush texture cache to release memory
         _previewTextureCache?.Flush(CVOptionFlags.None);
@@ -3135,7 +3210,7 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
         try
         {
             // ============================================================
-            // Create Metal texture ONCE, then do NOTHING!
+            // Create a Metal texture ONCE per surface, then do NOTHING!
             // The texture auto-updates because camera reuses IOSurface pool.
             // ============================================================
             // The camera keeps writing into the buffer that was wrapped, so the wrap is made once. Not on every
@@ -3144,8 +3219,18 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
             // until a restart happened to start on the reused buffer (Mac Catalyst, 2026-11-19). The buffer is
             // compared by handle, no allocation per frame; another one is wrapped again.
             var frameBuffer = RewrapOnBufferChange && sampleBuffer.Handle != IntPtr.Zero ? CMSampleBufferGetImageBuffer(sampleBuffer.Handle) : IntPtr.Zero;
+            uint surface = 0;
+            if (!RewrapOnBufferChange && sampleBuffer.Handle != IntPtr.Zero)
+            {
+                var image = CMSampleBufferGetImageBuffer(sampleBuffer.Handle);
+                var surfaceRef = image == IntPtr.Zero ? IntPtr.Zero : CVPixelBufferGetIOSurface(image);
+                if (surfaceRef != IntPtr.Zero)
+                    surface = IOSurfaceGetID(surfaceRef);
+            }
+
             if (_previewTexture == null //our lill trick we wrap (create _previewTexture) only once, then camera writes directly to it
-                || frameBuffer != IntPtr.Zero && frameBuffer != _previewTextureBuffer)
+                || frameBuffer != IntPtr.Zero && frameBuffer != _previewTextureBuffer
+                || !UseSurfaceTexture(surface))
             {
                 // FIRST FRAME ONLY: Create texture cache and texture
                 pixelBuffer = sampleBuffer.GetImageBuffer() as CVPixelBuffer;
@@ -3205,6 +3290,11 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
                         _previewTextureWidth = (int)width;
                         _previewTextureHeight = (int)height;
                         retireFence = _gpuTicket; // every reader that could hold the replaced texture has a ticket <= this
+                        if (surface != 0)
+                        {
+                            _previewTextureSurface = surface;
+                            _surfaceTextures.Add((surface, _previewTexture));
+                        }
                     }
                     if (RewrapOnBufferChange)
                     {
@@ -3218,9 +3308,13 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
                         _previewCvTexture = cvTexture;
                         ReleaseRetiredCvTextures();
                     }
-                    // NOTE: cvTexture (CVMetalTexture wrapper) is intentionally NOT disposed here.
-                    // The CVMetalTextureRef must stay alive to keep the IMTLTexture's IOSurface
-                    // backing valid. This is a one-time allocation (first frame only), not per-frame.
+                    else
+                    {
+                        // The texture keeps its surface alive by itself. The wrapper is released now, not at GC: until
+                        // then the camera cannot write into this surface again and goes on in other ones.
+                        cvTexture.Dispose();
+                        _previewTextureCache.Flush(CVOptionFlags.None);
+                    }
 
                     System.Diagnostics.Debug.WriteLine($"[NativeCameraiOS] Metal texture created ONCE: {width}x{height}");
 
@@ -3235,13 +3329,11 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
                 finally
                 {
                     pixelBuffer.Unlock(CVPixelBufferLock.None);
-                    if (RewrapOnBufferChange)
-                    {
-                        // GetImageBuffer() wraps with a retain of its own (owns: false); the texture keeps the buffer
-                        // now, and a wrapper left to GC holds a re-wrapped buffer out of the camera's pool
-                        pixelBuffer.Dispose();
-                        pixelBuffer = null;
-                    }
+
+                    // GetImageBuffer() wraps with a retain of its own (owns: false); the texture keeps the surface
+                    // now, and a wrapper left to GC holds the buffer out of the camera's pool
+                    pixelBuffer.Dispose();
+                    pixelBuffer = null;
                 }
             }
             else
@@ -3259,6 +3351,9 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
                     }
                 }
             }
+
+            if (_framesSinceStart < LiveFrame && ++_framesSinceStart == LiveFrame)
+                FormsControl?.OnCameraPictureLive();
 
             // Signal preview thread that new frame data is available in texture
             lock (_lockPendingBuffer)
@@ -3364,14 +3459,7 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
             // ring textures are produced fresh and can be wrapped with the new context.
             if (System.Threading.Interlocked.CompareExchange(ref _grContextChangedFlag, 0, 1) == 1)
             {
-                _metalScaler?.Dispose();
-                _metalScaler = null;
-                lock (_lockGpuPreview)
-                {
-                    _gpuPreviewTexture = null;
-                    _gpuPreviewWidth = 0;
-                    _gpuPreviewHeight = 0;
-                }
+                DisposeMetalScaler();
             }
 
             // Drain ObjC autoreleased objects each iteration (Metal API objects, CVMetalTexture wrappers, etc.)
@@ -3430,7 +3518,7 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
                     _metalScaler.OutputWidth != baseW ||
                     _metalScaler.OutputHeight != baseH)
                 {
-                    _metalScaler?.Dispose();
+                    DisposeMetalScaler();
                     _metalScaler = new MetalPreviewScaler();
                     if (!_metalScaler.Initialize(width, height, baseW, baseH))
                     {
@@ -3438,6 +3526,10 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
                         _metalScaler = null;
                     }
                 }
+
+                // another output size (the phone was turned): the scaler frees its textures and makes new ones
+                if (_gpuPreviewTexture != null && (_gpuPreviewWidth != outW || _gpuPreviewHeight != outH))
+                    ClearGpuPreview();
 
                 IMTLTexture outTex = null;
                 if (_metalScaler != null && _metalScaler.IsInitialized)
@@ -3603,6 +3695,26 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
     }
 
     /// <summary>
+    /// Takes the texture away from the paint thread. Always before the scaler that owns it frees it.
+    /// </summary>
+    private void ClearGpuPreview()
+    {
+        lock (_lockGpuPreview)
+        {
+            _gpuPreviewTexture = null;
+            _gpuPreviewWidth = 0;
+            _gpuPreviewHeight = 0;
+        }
+    }
+
+    private void DisposeMetalScaler()
+    {
+        ClearGpuPreview();
+        _metalScaler?.Dispose();
+        _metalScaler = null;
+    }
+
+    /// <summary>
     /// GPU zero-copy preview: wraps cached Metal texture as SKImage on paint thread.
     /// Call from SkiaCamera.Paint() which has GRContext. Returns null if no texture ready.
     /// </summary>
@@ -3611,27 +3723,26 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
         if (grContext == null)
             return null;
 
-        IMTLTexture texture = null;
-        int w = 0, h = 0;
+        // wrapped inside the lock: the image holds the texture itself from then on, before that a stop could free it
         lock (_lockGpuPreview)
         {
-            texture = _gpuPreviewTexture;
-            w = _gpuPreviewWidth;
-            h = _gpuPreviewHeight;
-        }
+            var texture = _gpuPreviewTexture;
+            var w = _gpuPreviewWidth;
+            var h = _gpuPreviewHeight;
 
-        if (texture == null || w <= 0 || h <= 0)
-            return null;
+            if (texture == null || w <= 0 || h <= 0)
+                return null;
 
-        try
-        {
-            var mtlInfo = new GRMtlTextureInfo(texture.Handle);
-            using var backendTexture = new GRBackendTexture(w, h, false, mtlInfo);
-            return SKImage.FromTexture(grContext, backendTexture, GRSurfaceOrigin.TopLeft, SKColorType.Bgra8888);
-        }
-        catch
-        {
-            return null;
+            try
+            {
+                var mtlInfo = new GRMtlTextureInfo(texture.Handle);
+                using var backendTexture = new GRBackendTexture(w, h, false, mtlInfo);
+                return SKImage.FromTexture(grContext, backendTexture, GRSurfaceOrigin.TopLeft, SKColorType.Bgra8888);
+            }
+            catch
+            {
+                return null;
+            }
         }
     }
 

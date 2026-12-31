@@ -148,6 +148,7 @@ namespace DrawnUi.Camera
         private long _liveVideoStartTimestampNs = -1;
         private long _videoTimestampBaseNs = -1;
         private bool _videoClockMismatchDetected;
+        private long _videoClockOffsetNs;
         private long _audioPtsOffsetUs = 0;
         /// <summary>
         /// Inline A/V sync: first video PTS (µs) actually written to muxer.
@@ -253,7 +254,13 @@ namespace DrawnUi.Camera
         private readonly Queue<QueuedFrame> _frameQueue = new();
         private readonly int _maxQueuedFrames = 90;  // Max 3 seconds @ 30fps
 
-        internal GRContext CurrentGrContext => _grContext;
+        [ThreadStatic] private static AndroidCaptureVideoEncoder _onThisThread;
+
+        /// <summary>
+        /// The encoder whose GL thread is the calling thread, else null. A GRContext belongs to one thread: only code
+        /// that finds its encoder here may draw with the encoder's one.
+        /// </summary>
+        internal static AndroidCaptureVideoEncoder OnThisThread => _onThisThread;
 
         // Drop only the warm-up dummy encoded sample before recording actually begins.
         private bool _skipFirstEncodedSample = true;
@@ -2047,7 +2054,7 @@ namespace DrawnUi.Camera
         }
 
         internal bool TryScaleGpuImageForML(SKImage sourceImage, int targetWidth, int targetHeight, byte[] outputBuffer,
-            float cropRatio, int outputRotation)
+            float cropRatio, int outputRotation, FilterQuality quality = FilterQuality.Medium)
         {
             if (_grContext == null || sourceImage == null)
                 return false;
@@ -2068,7 +2075,7 @@ namespace DrawnUi.Camera
                 return false;
 
             _mlPaint ??= new SKPaint();
-            var sampling = SkiaSamplingOptions.GetSamplingOptions(FilterQuality.Medium);
+            var sampling = SkiaSamplingOptions.GetSamplingOptions(quality);
             SkiaCamera.GetDrawSizeForOutputRotation(targetWidth, targetHeight, outputRotation, out int drawWidth, out int drawHeight);
             var src = SkiaCamera.GetCenterCropSourceRect(sourceImage.Width, sourceImage.Height, drawWidth, drawHeight, cropRatio);
             var dst = new SKRect(0, 0, drawWidth, drawHeight);
@@ -2205,6 +2212,7 @@ namespace DrawnUi.Camera
         private void GpuEncodingLoop()
         {
             _glThreadId = Environment.CurrentManagedThreadId;
+            _onThisThread = this;
 
             while (!_stopGpuThread)
             {
@@ -2268,6 +2276,64 @@ namespace DrawnUi.Camera
         /// Called from camera OnFrameAvailable callback - MUST BE FAST!
         /// Just stores context and signals, no heavy work here.
         /// </summary>
+        /// <summary>
+        /// True once this encoder produced its first preview frame; until then the camera's own preview stays on screen.
+        /// </summary>
+        public bool HasDeliveredPreview { get; private set; }
+
+        AhbPreview _hardwareBufferPreview;
+        bool _hardwareBufferPreviewTried;
+
+        /// <summary>
+        /// The recording preview's hardware buffers (null when not used): the canvas samples them like the camera preview's.
+        /// </summary>
+        internal AhbPreview HardwareBufferPreview => _hardwareBufferPreview;
+
+        /// <summary>
+        /// GL thread, encoder framebuffer complete: downscales it into a hardware buffer the canvas samples, and publishes
+        /// buffers the GPU already finished. Never waits for the GPU. False when hardware buffers cannot be used.
+        /// </summary>
+        bool TryPublishHardwareBufferPreview()
+        {
+            if (!_hardwareBufferPreviewTried)
+            {
+                _hardwareBufferPreviewTried = true;
+                int maxPw = ParentCamera?.NativeControl?.PreviewWidth ?? 800;
+                int pw = Math.Min(_width, maxPw);
+                int ph = Math.Max(1, (int)Math.Round(_height * (pw / (double)_width)));
+                var buffers = new AhbPreview(pw, ph, 5); // one GPU frame in flight on top of written/ready/shown
+                if (buffers.InitGl())
+                    _hardwareBufferPreview = buffers;
+            }
+
+            var preview = _hardwareBufferPreview;
+            if (preview == null || preview.Disabled)
+                return false;
+
+            if (preview.PublishFinished())
+            {
+                HasDeliveredPreview = true;
+                PreviewAvailable?.Invoke(this, EventArgs.Empty);
+            }
+
+            int index = preview.BeginWrite();
+            if (index < 0)
+            {
+                // the canvas holds every buffer: skip this preview frame, the redraw brings them back
+                ParentCamera?.UpdatePreview();
+                return true;
+            }
+
+            // bilinear downscale + Y-flip (encoder surface is bottom-up), as GlPreviewScaler does
+            GLES30.GlBindFramebuffer(GLES30.GlReadFramebuffer, 0);
+            GLES30.GlBindFramebuffer(GLES30.GlDrawFramebuffer, preview.Framebuffer(index));
+            GLES30.GlBlitFramebuffer(0, 0, _width, _height, 0, preview.Height, preview.Width, 0,
+                GLES20.GlColorBufferBit, GLES20.GlLinear);
+            GLES20.GlBindFramebuffer(GLES20.GlFramebuffer, 0);
+            preview.SubmitWrite(index);
+            return true;
+        }
+
         public void SignalGpuFrame(
             TimeSpan timestamp,
             Action<DrawableFrame> frameProcessor,
@@ -2454,7 +2520,11 @@ namespace DrawnUi.Camera
                     // A synchronous GL readback preserves the final frame without the snapshot aliasing
                     // that can make RenderFrameForRecording look like it is feeding back into itself.
                     
-                    if (AndroidCameraProcessingFlags.UsePreviewGlScalerOnGpuPathWhenRecording)
+                    if (TryPublishHardwareBufferPreview())
+                    {
+                        // preview in hardware buffers sampled by the canvas: no readback, no GPU wait here
+                    }
+                    else if (AndroidCameraProcessingFlags.UsePreviewGlScalerOnGpuPathWhenRecording)
                     {
                         // GPU-native preview generation (glBlitFramebuffer + async PBO, mirrors MetalPreviewScaler).
                         // Downscale on GPU first, then read back only the small buffer (~900KB vs ~8MB).
@@ -2490,6 +2560,7 @@ namespace DrawnUi.Camera
                                     _latestPreviewImage = previewImage;
                                 }
 
+                                HasDeliveredPreview = true;
                                 PreviewAvailable?.Invoke(this, EventArgs.Empty);
                             }
                         }
@@ -2543,6 +2614,14 @@ namespace DrawnUi.Camera
 
                 EncodedFrameCount++;
 
+                // show this frame's preview now, not with the next camera frame: the GPU had the encoding time to
+                // finish it, the rest is waited here, within the frame budget, when this thread would idle anyway
+                if (_hardwareBufferPreview != null && _hardwareBufferPreview.PublishFinished(20_000_000))
+                {
+                    HasDeliveredPreview = true;
+                    PreviewAvailable?.Invoke(this, EventArgs.Empty);
+                }
+
                 // Notify SkiaCamera for FPS tracking
                 OnGpuFrameProcessed?.Invoke();
             }
@@ -2567,6 +2646,14 @@ namespace DrawnUi.Camera
         /// <param name="cameraWidth">Camera's native output width (before rotation correction)</param>
         /// <param name="cameraHeight">Camera's native output height (before rotation correction)</param>
         public bool InitializeGpuCameraPath(bool isFrontCamera, int cameraWidth = 0, int cameraHeight = 0)
+            => InitializeGpuCameraPath(isFrontCamera, cameraWidth, cameraHeight, null, null);
+
+        /// <summary>
+        /// Same, on a camera-owned detached SurfaceTexture the running camera session already streams to,
+        /// so recording starts without a camera session rebuild.
+        /// </summary>
+        public bool InitializeGpuCameraPath(bool isFrontCamera, int cameraWidth, int cameraHeight,
+            Android.Graphics.SurfaceTexture external, Surface externalSurface)
         {
             if (!GpuCameraFrameProvider.IsSupported())
             {
@@ -2581,10 +2668,10 @@ namespace DrawnUi.Camera
                 return false;
             }
 
-            return RunOnGlThread(() => InitializeGpuCameraPathOnGlThread(isFrontCamera, cameraWidth, cameraHeight));
+            return RunOnGlThread(() => InitializeGpuCameraPathOnGlThread(isFrontCamera, cameraWidth, cameraHeight, external, externalSurface));
         }
 
-        private bool InitializeGpuCameraPathOnGlThread(bool isFrontCamera, int cameraWidth, int cameraHeight)
+        private bool InitializeGpuCameraPathOnGlThread(bool isFrontCamera, int cameraWidth, int cameraHeight, Android.Graphics.SurfaceTexture external, Surface externalSurface)
         {
             try
             {
@@ -2598,7 +2685,7 @@ namespace DrawnUi.Camera
                 int surfaceH = cameraHeight > 0 ? cameraHeight : _height;
 
                 _gpuFrameProvider = new GpuCameraFrameProvider();
-                if (!_gpuFrameProvider.Initialize(surfaceW, surfaceH))
+                if (!_gpuFrameProvider.Initialize(surfaceW, surfaceH, external, externalSurface))
                 {
                     System.Diagnostics.Debug.WriteLine("[AndroidEncoder] Failed to initialize GpuCameraFrameProvider");
                     _gpuFrameProvider?.Dispose();
@@ -4070,15 +4157,7 @@ namespace DrawnUi.Camera
             // matching the prerecording path behavior. Audio also uses CaptureStartAbsoluteNs.
             if (UseSharedMediaOriginForLiveSync && CaptureStartAbsoluteNs > 0 && absoluteVideoTimestampNs > 0)
             {
-                if (_videoTimestampBaseNs < 0)
-                {
-                    _videoTimestampBaseNs = absoluteVideoTimestampNs;
-                    // Detect clock domain mismatch: SurfaceTexture.Timestamp may use CLOCK_BOOTTIME
-                    // on devices with SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME while CaptureStartAbsoluteNs
-                    // uses CLOCK_MONOTONIC. The delta includes total device suspend time (hours).
-                    _videoClockMismatchDetected = Math.Abs(absoluteVideoTimestampNs - CaptureStartAbsoluteNs) > 5_000_000_000L;
-                }
-                long relativeNs = absoluteVideoTimestampNs - (_videoClockMismatchDetected ? _videoTimestampBaseNs : CaptureStartAbsoluteNs);
+                long relativeNs = VideoNsSinceCaptureStart(absoluteVideoTimestampNs);
                 if (relativeNs < 0)
                 {
                     relativeNs = 0;
@@ -4094,12 +4173,7 @@ namespace DrawnUi.Camera
             // eliminating drift from DateTime.Now which was the old fallback.
             if (UseMonotonicVideoPts && CaptureStartAbsoluteNs > 0 && absoluteVideoTimestampNs > 0)
             {
-                if (_videoTimestampBaseNs < 0)
-                {
-                    _videoTimestampBaseNs = absoluteVideoTimestampNs;
-                    _videoClockMismatchDetected = Math.Abs(absoluteVideoTimestampNs - CaptureStartAbsoluteNs) > 5_000_000_000L;
-                }
-                long relativeNs = absoluteVideoTimestampNs - (_videoClockMismatchDetected ? _videoTimestampBaseNs : CaptureStartAbsoluteNs);
+                long relativeNs = VideoNsSinceCaptureStart(absoluteVideoTimestampNs);
                 if (relativeNs < 0)
                 {
                     relativeNs = 0;
@@ -4113,6 +4187,36 @@ namespace DrawnUi.Camera
             long fallbackPtsNs = fallbackTimestamp.Ticks * 100L;
             frameTimestamp = fallbackTimestamp;
             return fallbackPtsNs;
+        }
+
+        /// <summary>
+        /// Video frame time since <see cref="CaptureStartAbsoluteNs"/> (CLOCK_MONOTONIC, the audio clock too).
+        /// Camera frames carry CLOCK_BOOTTIME on devices with SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME; BOOTTIME runs
+        /// ahead of MONOTONIC by the device's total sleep time, so such frames are converted to MONOTONIC here.
+        /// Measuring video from its first frame instead would put the sound late by the time from start to first frame.
+        /// </summary>
+        private long VideoNsSinceCaptureStart(long absoluteVideoTimestampNs)
+        {
+            if (_videoTimestampBaseNs < 0)
+            {
+                _videoTimestampBaseNs = absoluteVideoTimestampNs;
+                _videoClockOffsetNs = 0;
+                _videoClockMismatchDetected = false;
+                // a fresh frame was captured a moment ago: its timestamp sits next to "now" of the clock it uses
+                // (BOOTTIME or MONOTONIC, they differ by the time spent in deep sleep)
+                long nowMonotonicNs = Super.GetCurrentTimeNanos();
+                long nowBootNs = Android.OS.SystemClock.ElapsedRealtimeNanos();
+                long fromMonotonic = Math.Abs(absoluteVideoTimestampNs - nowMonotonicNs);
+                long fromBoot = Math.Abs(absoluteVideoTimestampNs - nowBootNs);
+                if (fromBoot < fromMonotonic)
+                    _videoClockOffsetNs = nowBootNs - nowMonotonicNs;
+                if (Math.Min(fromBoot, fromMonotonic) > 5_000_000_000L)
+                    _videoClockMismatchDetected = true; // unknown clock: fall back to the first frame
+            }
+
+            return _videoClockMismatchDetected
+                ? absoluteVideoTimestampNs - _videoTimestampBaseNs
+                : absoluteVideoTimestampNs - _videoClockOffsetNs - CaptureStartAbsoluteNs;
         }
 
         private long GetOrInitializeSharedMediaOrigin(long absoluteTimestampNs)
@@ -4260,6 +4364,10 @@ namespace DrawnUi.Camera
                 _useGpuCameraPath = false;
             }
 
+            _hardwareBufferPreview?.ReleaseGl();
+            _hardwareBufferPreview = null;
+            _hardwareBufferPreviewTried = false;
+
             _cpuSurface?.Dispose();
             _cpuSurface = null;
 
@@ -4267,6 +4375,9 @@ namespace DrawnUi.Camera
             _cpuBitmap = null;
 
             _nv12Buffer = null;
+
+            _mlGpuSurface?.Dispose();
+            _mlGpuSurface = null;
 
             _skSurface?.Dispose();
             _skSurface = null;

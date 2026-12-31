@@ -2696,7 +2696,10 @@ public partial class NativeCamera : IDisposable, INativeCamera, INotifyPropertyC
         // the capture stops and restarts the frame reader: a step of the lifecycle loop, never during a start or stop
         _ = RunInLifecycle(TakePictureCoreAsync).ContinueWith(t =>
         {
-            _isCapturingStill = false; // skipped because the camera was disposed
+            // skipped because the camera was disposed
+            _isCapturingStill = false;
+            var off = new InvalidOperationException("the camera is off");
+            MainThread.BeginInvokeOnMainThread(() => StillImageCaptureFailed?.Invoke(off));
         }, TaskContinuationOptions.OnlyOnCanceled);
     }
 

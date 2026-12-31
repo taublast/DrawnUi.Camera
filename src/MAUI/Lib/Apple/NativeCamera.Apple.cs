@@ -558,14 +558,23 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
     {
         var generation = Volatile.Read(ref _lifecycleGeneration);
 
-        while (Volatile.Read(ref _framesSinceStart) < LiveFrame
-               && generation == Volatile.Read(ref _lifecycleGeneration)
-               && Environment.TickCount64 - Volatile.Read(ref _framesResetAt) < 2000)
+        while (true)
         {
+            // a stop the app asked for ends the wait; a restart (the first launch has one after the permission
+            // prompts) does not
+            if (generation != Volatile.Read(ref _lifecycleGeneration) && FormsControl?.IsOn != true)
+                return false;
+
+            var running = State == CameraProcessorState.Enabled;
+
+            if (running && Volatile.Read(ref _framesSinceStart) >= LiveFrame)
+                return true;
+
+            if (Environment.TickCount64 - Volatile.Read(ref _framesResetAt) >= 2000)
+                return running;
+
             await Task.Delay(10);
         }
-
-        return generation == Volatile.Read(ref _lifecycleGeneration);
     }
 
     /// <summary>
@@ -2282,7 +2291,6 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
                     StillImageCaptureFailed?.Invoke(new UnauthorizedAccessException($"Photo library access denied. Status: {status}"));
                     return;
                 }
-
 
                 var cameraPosition = false
                     ? AVCaptureDevicePosition.Front

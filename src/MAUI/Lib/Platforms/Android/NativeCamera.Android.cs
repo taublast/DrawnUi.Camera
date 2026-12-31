@@ -2705,8 +2705,16 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
         Task.Run(async () =>
         {
             var from = System.Environment.TickCount64;
-            while (!callback.Live && callback == mCaptureCallback && System.Environment.TickCount64 - from < 5000)
+            while (System.Environment.TickCount64 - from < 5000)
             {
+                var current = mCaptureCallback;
+                if (current?.Live == true)
+                    break;
+
+                // a stop the app asked for ends the wait, a restart does not
+                if (current != callback && FormsControl?.IsOn != true)
+                    break;
+
                 await Task.Delay(10);
             }
 

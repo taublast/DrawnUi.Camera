@@ -551,15 +551,21 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
     /// <summary>
     /// The camera reports On before its first picture, and a photo asked for in that moment fails ("Cannot Record").
     /// Waits for the first exposed picture, at most until 2 s after the start: a camera that sends no preview pictures
-    /// must not delay its photos.
+    /// must not delay its photos. False when the camera was stopped meanwhile. Call it before _isCapturingStill is set,
+    /// no pictures are counted after that.
     /// </summary>
-    private async Task WaitForLivePicture()
+    private async Task<bool> WaitForLivePicture()
     {
+        var generation = Volatile.Read(ref _lifecycleGeneration);
+
         while (Volatile.Read(ref _framesSinceStart) < LiveFrame
+               && generation == Volatile.Read(ref _lifecycleGeneration)
                && Environment.TickCount64 - Volatile.Read(ref _framesResetAt) < 2000)
         {
             await Task.Delay(10);
         }
+
+        return generation == Volatile.Read(ref _lifecycleGeneration);
     }
 
     /// <summary>
@@ -2261,6 +2267,12 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
         {
             try
             {
+                if (!await WaitForLivePicture())
+                {
+                    StillImageCaptureFailed?.Invoke(new InvalidOperationException("the camera is off"));
+                    return;
+                }
+
                 _isCapturingStill = true;
 
                 var status = await PHPhotoLibrary.RequestAuthorizationAsync(PHAccessLevel.ReadWrite);
@@ -2271,7 +2283,6 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
                     return;
                 }
 
-                await WaitForLivePicture();
 
                 var cameraPosition = false
                     ? AVCaptureDevicePosition.Front

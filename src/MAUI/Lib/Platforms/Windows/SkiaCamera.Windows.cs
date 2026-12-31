@@ -1399,7 +1399,7 @@ public partial class SkiaCamera : SkiaControl
     /// <returns>Async task</returns>
     public async Task StartVideoRecording()
     {
-        if (IsBusy || IsRecording)
+        if (IsBusy || IsRecording || Volatile.Read(ref _recordingWaits) != 0)
             return;
 
         if (IsPreRecording)
@@ -1415,7 +1415,7 @@ public partial class SkiaCamera : SkiaControl
         _recordingRequested = DateTime.Now;
         try
         {
-            await StartVideoRecordingCore();
+            await TrackRecordingStart(StartVideoRecordingCore);
         }
         finally
         {

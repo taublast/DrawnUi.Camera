@@ -2062,7 +2062,9 @@ public partial class SkiaCamera
     /// - Otherwise: Start normal file recording
     /// </summary>
     /// <returns>Async task</returns>
-    public async Task StartVideoRecording() //OK
+    public Task StartVideoRecording() => TrackRecordingStart(StartVideoRecordingCore);
+
+    private async Task StartVideoRecordingCore() //OK
     {
         if (IsBusy)
         {

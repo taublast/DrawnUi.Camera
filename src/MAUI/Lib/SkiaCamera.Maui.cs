@@ -108,16 +108,66 @@ public partial class SkiaCamera : SkiaControl
     /// </summary>
     public Task ResumeVideoRecording() => SetRecordingPausedAsync(false);
 
+    // the StartVideoRecording call in progress, null when none
+    private TaskCompletionSource _recordingStart;
+
+    // what the last PauseVideoRecording / ResumeVideoRecording asked for
+    private volatile bool _pauseWanted;
+
+    private async Task TrackRecordingStart(Func<Task> start)
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (Interlocked.CompareExchange(ref _recordingStart, started, null) != null)
+        {
+            await start(); // a second call while the first one is starting
+            return;
+        }
+
+        try
+        {
+            await start();
+        }
+        finally
+        {
+            Volatile.Write(ref _recordingStart, null);
+            started.SetResult();
+        }
+    }
+
     private async Task SetRecordingPausedAsync(bool paused)
     {
         // live recording only: pre-recording keeps its own behaviour
-        if (!IsRecording || IsPreRecording || IsRecordingPaused == paused)
+        if (IsPreRecording)
+            return;
+
+        _pauseWanted = paused;
+
+        // pressed while the recording is still starting: it applies as soon as the recording can take it
+
+#if WINDOWS
+
+        // the platform part waits for the encoder itself and applies the pause from the press
+        while (!IsRecording && Volatile.Read(ref _recordingStart) != null)
+            await Task.Delay(5);
+
+#else
+
+        await (Volatile.Read(ref _recordingStart)?.Task ?? Task.CompletedTask);
+
+#endif
+
+        if (!IsRecording || IsPreRecording || IsRecordingPaused == paused || _pauseWanted != paused)
             return;
 
         await SetRecordingPausedPlatform(paused);
 
-        if (IsRecording)
-            SetIsRecordingPaused(paused);
+        if (!IsRecording)
+            return;
+
+        SetIsRecordingPaused(paused);
+
+        if (_pauseWanted != paused) // the opposite was pressed meanwhile
+            await SetRecordingPausedAsync(!paused);
     }
 
     private partial Task SetRecordingPausedPlatform(bool paused);

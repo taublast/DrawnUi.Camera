@@ -1948,6 +1948,14 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
             mCameraOpenCloseLock.Release();
             GC.Collect();
         }
+
+        // a photo still on its way does not come any more
+        if (Volatile.Read(ref _photoPending) != 0)
+        {
+            mState = STATE_PREVIEW;
+            CapturingStill = false;
+            ReportPhotoFailed(new InvalidOperationException("the camera is off"));
+        }
     }
 
     // Starts a background thread and its {@link Handler}.
@@ -2722,8 +2730,22 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
         });
     }
 
+    // 1 from the request to the camera until the photo or its failure is reported
+    private int _photoPending;
+
+    /// <summary>
+    /// Reports the failure of the photo in progress, once: TakePicture waits for it.
+    /// </summary>
+    private void ReportPhotoFailed(Exception e)
+    {
+        if (Interlocked.Exchange(ref _photoPending, 0) != 0)
+            StillImageCaptureFailed?.Invoke(e);
+    }
+
     private void CaptureStillImage()
     {
+        Volatile.Write(ref _photoPending, 1);
+
         try
         {
             mPreviewRequestBuilder.Set(CaptureRequest.ControlAfTrigger, (int)ControlAFTrigger.Start);
@@ -2736,7 +2758,7 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
             // camera off (no session) or closing: report it, or TakePicture never completes
             Trace.WriteLine(e);
             mState = STATE_PREVIEW;
-            StillImageCaptureFailed?.Invoke(e);
+            ReportPhotoFailed(e);
         }
     }
 
@@ -2799,7 +2821,7 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
 
     void OnCaptureError(Exception e)
     {
-        StillImageCaptureFailed(e);
+        ReportPhotoFailed(e);
 
         CapturingStill = false;
         StopCapturingStillImage();
@@ -2807,6 +2829,7 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
 
     void OnCaptureSuccess(CapturedImage result)
     {
+        Volatile.Write(ref _photoPending, 0);
         StillImageCaptureSuccess?.Invoke(result);
         CapturingStill = false;
         StopCapturingStillImage();

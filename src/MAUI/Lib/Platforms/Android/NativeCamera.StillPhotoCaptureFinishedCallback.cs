@@ -36,7 +36,13 @@ namespace DrawnUi.Camera
 
             public override void OnCaptureFailed(CameraCaptureSession session, CaptureRequest request, CaptureFailure failure)
             {
-                // the picture can still arrive without its result: it then takes the last known values
+                if (!failure.WasImageCaptured())
+                {
+                    _camera.OnCaptureError(new System.InvalidOperationException("the camera could not take the picture"));
+                    return;
+                }
+
+                // the picture still arrives without its result: it then takes the last known values
                 _camera.OnStillResult(null);
             }
         }

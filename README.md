@@ -28,7 +28,19 @@ Read the [blog article](https://taublast.github.io/posts/VideoRecording) about t
 
 ![vlc_0Y0bMKzuHM](https://github.com/user-attachments/assets/21ced7c4-7a05-44bc-ad39-9cfb44c3a4b4)
 
-## What's New  1.10.9.20
+## What's New  1.10.9.21
+
+ * iPhone and Mac: a clip begins when you press the button, with sound and picture together from the first frame.
+ * iPhone: clips open with a correctly exposed picture, also right after switching between photo and video or between front and back camera.
+ * `StartVideoRecording()` called right after a settings change (`CaptureMode`, `Facing`, a format) starts the clip as soon as the camera is back with the new settings. `IsRecording` turns true at that moment.
+ * `PauseVideoRecording()` and `ResumeVideoRecording()` work from the first moment, also while a recording is still starting.
+ * `TakePicture()` works as soon as `State` is `On`, on iPhone, Mac and Android: the photo is taken with the camera's first picture.
+ * Android: every photo carries its own ISO, exposure time, aperture and focal length.
+ * Android: the preview keeps running through long series of clips, also when the app holds on to preview pictures.
+ * Android: `TryGetRgba` reads small pictures for AI models safely while a recording starts.
+ * Windows: recordings stop quickly, also on a busy PC, and sound stays in time clip after clip.
+
+## Previously 
 
  * Android: videos record correctly with every audio preset.
  * Android emulator: video recording works.
@@ -51,9 +63,6 @@ Read the [blog article](https://taublast.github.io/posts/VideoRecording) about t
  * Pictures with EXIF orientation 5 or 7 (rotated and mirrored) turn the right way in `CapturedImage`.
  * A capture or video format without a size yet describes its aspect ratio as `0:0`.
  * `DrawnUi.Net.Camera` is built on DrawnUi.Net 1.10.9.1.
-
-## Previously 
-
  * iOS: the camera and a recording start without holding up the UI: the session, the audio engine and the video writer start on worker threads.
  * iOS: the camera restarts by itself when the system resets its media services, and the preview goes on.
  * iOS: the preview keeps running when a photo is taken right as the camera switches between photo and video.

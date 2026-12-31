@@ -69,6 +69,7 @@ public partial class SkiaCamera : SkiaControl
 
                 var info = new SKImageInfo(width, height);
                 SKSurface? surface = null;
+                SkiaImage? image = null;
 
                 try
                 {
@@ -92,7 +93,7 @@ public partial class SkiaCamera : SkiaControl
 
                     var destination = new SKRect(0, 0, info.Width, info.Height);
 
-                    var image = new SkiaImage
+                    image = new SkiaImage
                     {
                         Tag = "Render",
                         LoadSourceOnFirstDraw = true,
@@ -104,6 +105,9 @@ public partial class SkiaCamera : SkiaControl
                         ZoomX = TextureScale,
                         ZoomY = TextureScale,
                         ImageBitmap = new LoadedImageSource(captured.Image)
+                        {
+                            ProtectFromDispose = true // the captured image stays the caller's
+                        }
                     };
 
                     if (rotation != 0)
@@ -224,6 +228,9 @@ public partial class SkiaCamera : SkiaControl
 
                     canvas.Flush();
 
+                    ReleaseRenderImage(image);
+                    image = null;
+
                     if (!useGpu)
                     {
                         tcs.SetResult(surface.Snapshot());
@@ -250,6 +257,9 @@ public partial class SkiaCamera : SkiaControl
                 }
                 finally
                 {
+                    if (image != null)
+                        ReleaseRenderImage(image);
+
                     if (surface != null)
                         ReturnSurface(surface);
                 }
@@ -261,6 +271,25 @@ public partial class SkiaCamera : SkiaControl
         });
 
         return tcs.Task;
+    }
+
+    /// <summary>
+    /// Releases the control a photo was rendered with. A shader effect keeps the picture it read, a GPU texture when
+    /// rendered with the GPU: released here, on the rendering thread. Left to the garbage collector it was freed on the
+    /// finalizer thread, where the GPU context must not be used.
+    /// </summary>
+    static void ReleaseRenderImage(SkiaImage image)
+    {
+        foreach (var effect in image.VisualEffects.ToList())
+        {
+            effect.Dettach();
+
+            // a subclass may own more than its shader and can be used again by the app for the next photo
+            if (effect.GetType() == typeof(SkiaShaderEffect))
+                effect.Dispose();
+        }
+
+        image.Dispose();
     }
 
     /// <summary>

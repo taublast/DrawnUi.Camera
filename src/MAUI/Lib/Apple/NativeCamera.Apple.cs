@@ -546,6 +546,21 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
     // frames since the camera started, counted up to LiveFrame: the first ones come before the exposure is set
     private int _framesSinceStart;
     private const int LiveFrame = 3;
+    private long _framesResetAt;
+
+    /// <summary>
+    /// The camera reports On before its first picture, and a photo asked for in that moment fails ("Cannot Record").
+    /// Waits for the first exposed picture, at most until 2 s after the start: a camera that sends no preview pictures
+    /// must not delay its photos.
+    /// </summary>
+    private async Task WaitForLivePicture()
+    {
+        while (Volatile.Read(ref _framesSinceStart) < LiveFrame
+               && Environment.TickCount64 - Volatile.Read(ref _framesResetAt) < 2000)
+        {
+            await Task.Delay(10);
+        }
+    }
 
     /// <summary>
     /// Points the preview texture at the surface this frame came in. False when that surface is not wrapped yet.
@@ -2256,6 +2271,8 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
                     return;
                 }
 
+                await WaitForLivePicture();
+
                 var cameraPosition = false
                     ? AVCaptureDevicePosition.Front
                     : AVCaptureDevicePosition.Back;
@@ -2987,6 +3004,7 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
             _previewTextureSurface = 0;
             _surfaceTextures.Clear();
             _framesSinceStart = 0;
+        Volatile.Write(ref _framesResetAt, Environment.TickCount64);
         }
         // Flush texture cache to release memory
         _previewTextureCache?.Flush(CVOptionFlags.None);

@@ -2694,7 +2694,24 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
 
     public void TakePicture()
     {
-        CaptureStillImage();
+        var callback = mCaptureCallback;
+        if (callback == null || callback.Live)
+        {
+            CaptureStillImage();
+            return;
+        }
+
+        // the camera reports On while it still opens: the photo is taken with its first picture
+        Task.Run(async () =>
+        {
+            var from = System.Environment.TickCount64;
+            while (!callback.Live && callback == mCaptureCallback && System.Environment.TickCount64 - from < 5000)
+            {
+                await Task.Delay(10);
+            }
+
+            CaptureStillImage();
+        });
     }
 
     private void CaptureStillImage()

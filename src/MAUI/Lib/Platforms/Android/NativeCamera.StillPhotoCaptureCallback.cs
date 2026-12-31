@@ -15,6 +15,9 @@ namespace DrawnUi.Camera
             private long _lastMetadataTimeNs;
             private const long MetadataIntervalNs = 500_000_000; // 500ms
 
+            /// <summary>The camera delivers pictures since its start (a new callback is made for every start).</summary>
+            public volatile bool Live;
+
             public PhotoModeCaptureCallback(IntPtr handle, Android.Runtime.JniHandleOwnership transfer)
                 : base(handle, transfer) { }
 
@@ -29,6 +32,8 @@ namespace DrawnUi.Camera
 
             public override void OnCaptureCompleted(CameraCaptureSession session, CaptureRequest request, TotalCaptureResult result)
             {
+                Live = true;
+
                 // Count every hardware frame — fires on camera system thread regardless of surface (GPU or ImageReader)
                 _camera._rawFrameCount++;
                 _camera._rawFrameCountTotal++;

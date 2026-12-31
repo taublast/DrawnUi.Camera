@@ -2758,7 +2758,7 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
             // camera off (no session) or closing: report it, or TakePicture never completes
             Trace.WriteLine(e);
             mState = STATE_PREVIEW;
-            ReportPhotoFailed(e);
+            ReportPhotoFailed(CaptureSession == null ? new InvalidOperationException("the camera is off", e) : e);
         }
     }
 

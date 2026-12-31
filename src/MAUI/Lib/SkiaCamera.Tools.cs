@@ -93,25 +93,7 @@ public partial class SkiaCamera : SkiaControl
 
                     var destination = new SKRect(0, 0, info.Width, info.Height);
 
-                    image = new SkiaImage
-                    {
-                        Tag = "Render",
-                        LoadSourceOnFirstDraw = true,
-                        VerticalOptions = LayoutOptions.Fill,
-                        HorizontalOptions = LayoutOptions.Fill,
-                        IsClippedToBounds = false,
-                        AddEffect = this.Effect,
-                        Aspect = TransformAspect.None,
-                        ZoomX = TextureScale,
-                        ZoomY = TextureScale,
-                        ImageBitmap = new LoadedImageSource(captured.Image)
-                        {
-                            ProtectFromDispose = true // the captured image stays the caller's
-                        }
-                    };
-
-                    if (rotation != 0)
-                        image.Rotation = -rotation;
+                    image = CreateRenderImage(captured.Image, rotation);
 
                     configureImage?.Invoke(image);
 
@@ -228,6 +210,13 @@ public partial class SkiaCamera : SkiaControl
 
                     canvas.Flush();
 
+#if IOS || MACCATALYST
+
+                    if (useGpu && composeBase == null)
+                        FreeMetalTextures(image, captured.Image, rotation);
+
+#endif
+
                     ReleaseRenderImage(image);
                     image = null;
 
@@ -274,13 +263,101 @@ public partial class SkiaCamera : SkiaControl
     }
 
     /// <summary>
+    /// The control a captured photo is rendered with. The picture stays the caller's.
+    /// </summary>
+    SkiaImage CreateRenderImage(SKImage source, int rotation)
+    {
+        var image = new SkiaImage
+        {
+            Tag = "Render",
+            LoadSourceOnFirstDraw = true,
+            VerticalOptions = LayoutOptions.Fill,
+            HorizontalOptions = LayoutOptions.Fill,
+            IsClippedToBounds = false,
+            AddEffect = this.Effect,
+            Aspect = TransformAspect.None,
+            ZoomX = TextureScale,
+            ZoomY = TextureScale,
+            ImageBitmap = new LoadedImageSource(source)
+            {
+                ProtectFromDispose = true
+            }
+        };
+
+        if (rotation != 0)
+            image.Rotation = -rotation;
+
+        return image;
+    }
+
+#if IOS || MACCATALYST
+
+    /// <summary>
+    /// Skia keeps one Metal program per effect, and each program holds the textures of its last draw until it draws
+    /// again: a full-size photo per effect (48 MB at 12 MP), outside Skia's resource cache, so no purge frees it.
+    /// The same effects drawn once more over a tiny picture leave only that one held.
+    /// </summary>
+    void FreeMetalTextures(SkiaImage rendered, SKImage photo, int rotation)
+    {
+        const int size = 64;
+        SkiaImage? tiny = null;
+        SKSurface? surface = null;
+
+        try
+        {
+            // same color type, alpha and color space as the photo: other ones would use another program
+            using var bitmap = new SKBitmap(new SKImageInfo(size, size, photo.ColorType, photo.AlphaType, photo.ColorSpace));
+            using var source = SKImage.FromBitmap(bitmap);
+            surface = CreateSurface(size, size, true);
+            tiny = CreateRenderImage(source, rotation);
+
+            foreach (var effect in rendered.VisualEffects.ToList())
+            {
+                effect.Dettach();
+                tiny.VisualEffects.Add(effect);
+            }
+
+            var context = new SkiaDrawingContext
+            {
+                Surface = surface,
+                Canvas = surface.Canvas,
+                Width = size,
+                Height = size
+            };
+
+            tiny.Render(new DrawingContext(context, new SKRect(0, 0, size, size), 1, null));
+            surface.Canvas.Flush();
+        }
+        catch (Exception e)
+        {
+            Super.Log(e); // the photo itself is ready, only its memory stays with the program
+        }
+        finally
+        {
+            if (tiny != null)
+                ReleaseRenderImage(tiny);
+
+            if (surface != null)
+                ReturnSurface(surface);
+        }
+    }
+
+#endif
+
+    /// <summary>
     /// Releases the control a photo was rendered with. A shader effect keeps the picture it read, a GPU texture when
     /// rendered with the GPU: released here, on the rendering thread. Left to the garbage collector it was freed on the
     /// finalizer thread, where the GPU context must not be used.
     /// </summary>
     static void ReleaseRenderImage(SkiaImage image)
     {
-        foreach (var effect in image.VisualEffects.ToList())
+        var effects = image.VisualEffects.ToList();
+
+        // taken out now: the control's own cleanup runs seconds later, when the app may use the effect for another photo
+        if (!image.VisualEffects.IsReadOnly)
+            image.VisualEffects.Clear();
+
+        foreach (var effect in effects)
         {
             effect.Dettach();
 

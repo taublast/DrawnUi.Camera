@@ -37,6 +37,7 @@ Read the [blog article](https://taublast.github.io/posts/VideoRecording) about t
  * iPhone and Mac: a clip begins when you press the button, with sound and picture together from the first frame.
  * iPhone and Mac: clips open with a correctly exposed picture, also right after switching between photo and video or between front and back camera.
  * `StartVideoRecording()` called right after a settings change (`CaptureMode`, `Facing`, a format) starts the clip as soon as the camera is back with the new settings. `IsRecording` turns true at that moment.
+ * `TakePicture()` called right after a settings change takes the photo as soon as the camera is back with the new settings.
  * `PauseVideoRecording()` and `ResumeVideoRecording()` work from the first moment, also while a recording is still starting.
  * `TakePicture()` works as soon as `State` is `On`, on iPhone, Mac and Android: the photo is taken with the camera's first picture.
  * iPhone and Mac: stable camera and mode switches while preview is on screen.

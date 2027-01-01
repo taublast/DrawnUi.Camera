@@ -5025,7 +5025,7 @@ public partial class SkiaCamera : SkiaControl
                 // (195 MB at 48 MP) that was never even disposed
                 Debug.WriteLine($"[SkiaCamera] Saving image {captured.Image.Width}x{captured.Image.Height}");
                 var encoded = captured.Image.Encode(format, quality);
-                return encoded?.AsStream();
+                return encoded?.AsStream(true); // the stream releases the encoded picture when it is closed
             }
 
             using var source = SKBitmap.FromImage(captured.Image);
@@ -5036,7 +5036,7 @@ public partial class SkiaCamera : SkiaControl
             var data = skBitmap.Encode(format, quality);
             if (!ReferenceEquals(skBitmap, source))
                 skBitmap.Dispose();
-            return data.AsStream();
+            return data.AsStream(true);
         }
         catch (Exception e)
         {

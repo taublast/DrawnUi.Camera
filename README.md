@@ -33,7 +33,7 @@ Read the [blog article](https://taublast.github.io/posts/VideoRecording) about t
 ## What's New  1.11.0.1
 
  * .NET 11: `DrawnUi.Maui.Camera` targets net11.0 for Android, iOS, Mac Catalyst and Windows, and `DrawnUi.Net.Camera` targets net11.0, next to .NET 10.
- * Built on DrawnUi 1.11.0.15. The packages target .NET 10 and .NET 11; .NET 9 apps keep the 1.10.9.15 camera packages.
+ * Built on DrawnUi 1.11.0.15. The packages target .NET 10 and .NET 11; .NET 9 apps use the 1.10.9.21 camera packages.
  * iPhone and Mac: a clip begins when you press the button, with sound and picture together from the first frame.
  * iPhone and Mac: clips open with a correctly exposed picture, also right after switching between photo and video or between front and back camera.
  * `StartVideoRecording()` called right after a settings change (`CaptureMode`, `Facing`, a format) starts the clip as soon as the camera is back with the new settings. `IsRecording` turns true at that moment.

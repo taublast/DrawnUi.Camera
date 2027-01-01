@@ -1931,7 +1931,9 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
                 return;
             }
 
-            var data = photo?.FileDataRepresentation;
+            // the shot keeps its full-size picture until it is released: never leave that to the collector
+            using var shot = photo;
+            var data = shot?.FileDataRepresentation;
             if (data == null)
                 _result.TrySetException(new InvalidOperationException("The photo output returned no data"));
             else
@@ -2611,7 +2613,7 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
     {
         try
         {
-            var data = NSData.FromStream(stream);
+            using var data = NSData.FromStream(stream); // the whole JPEG: released with the save, not by the collector
 
             // Photos re-serializes EXIF when it ingests raw data and drops everything stored out of
             // line (make, model, lens, exposure). Handing it a file URL instead makes it keep the

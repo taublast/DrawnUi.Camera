@@ -2848,6 +2848,12 @@ public partial class SkiaCamera : SkiaControl
                 return;
             }
 
+            // a settings change (CaptureMode, Facing, a format) restarts the camera in a moment: the photo is taken
+            // when it is back with the new settings, as a recording starts then
+            var restart = Volatile.Read(ref _restartDone);
+            if (restart != null)
+                await Task.WhenAny(restart.Task, Task.Delay(5000));
+
             var native = NativeControl;
             if (native == null)
             {

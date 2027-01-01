@@ -36,7 +36,7 @@ Read the [blog article](https://taublast.github.io/posts/VideoRecording) about t
  * `StartVideoRecording()` called right after a settings change (`CaptureMode`, `Facing`, a format) starts the clip as soon as the camera is back with the new settings. `IsRecording` turns true at that moment.
  * `TakePicture()` called right after a settings change takes the photo as soon as the camera is back with the new settings.
  * `PauseVideoRecording()` and `ResumeVideoRecording()` work from the first moment, also while a recording is still starting.
- * `TakePicture()` works as soon as `State` is `On`, on iPhone, Mac and Android: the photo is taken with the camera's first picture.
+ * `TakePicture()` works as soon as `State` is `On`, on iPhone, Mac and Android. On iPhone the photo is correctly exposed, also right after switching to the front camera.
  * iPhone and Mac: stable camera and mode switches while preview is on screen.
  * iPhone and Mac: memory stays level when you take many photos in a row.
  * Android: new `PrepareRecordingShaders()` builds your recording shader ahead. Call it when the user picks a look, and the first clip with it runs smoothly from its first frame.

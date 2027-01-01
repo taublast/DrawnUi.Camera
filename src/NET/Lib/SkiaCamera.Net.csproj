@@ -27,6 +27,7 @@
       <PackageProjectUrl>https://github.com/taublast/DrawnUi.Camera</PackageProjectUrl>
       <RepositoryUrl>https://github.com/taublast/DrawnUi.Camera</RepositoryUrl>
       <PackageLicenseExpression>MIT</PackageLicenseExpression>
+      <PackageReadmeFile>README.md</PackageReadmeFile>
       <CreatePackage>false</CreatePackage>
       <GenerateDocumentationFile>true</GenerateDocumentationFile>
       <IncludeSymbols>true</IncludeSymbols>
@@ -51,5 +52,9 @@
     </ItemGroup>
 
     <Import Project="..\..\Shared\Lib\DrawnUi.Camera.Shared.projitems" Label="Shared" />
+
+  <ItemGroup>
+    <None Include="..\..\..\README.md" Link="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
 
 </Project>

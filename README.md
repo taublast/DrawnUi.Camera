@@ -11,7 +11,7 @@ Use as Camera or a standalone Audio recorder inside any MAUI app by wrapping wit
 - Photo capture with post-processing and metadata
 - Video recording with real-time frame processing — overlays/effects baked in without post-processing
 - Audio-only recording mode with real-time sample visualization
-- [Pre-recording buffer](PreRecording.md) — capture seconds before the live recording started
+- [Pre-recording buffer](https://github.com/taublast/DrawnUi.Camera/blob/main/PreRecording.md) — capture seconds before the live recording started
 - Abort recording without saving
 - Manual and automatic camera selection with enumeration
 - Capture format management with quality presets and manual format selection
@@ -416,12 +416,12 @@ Performance note:
 
 | Document | Description |
 |----------|-------------|
-| [Usage Guide](docs/usage-guide.md) | Setup, properties, lifecycle, flash, capture, zoom, effects, live processing, permissions, MVVM example, code detection |
-| [Video Recording](docs/video-recording.md) | Recording, audio control, real-time processing, GPS & metadata, AudioSampleConverter |
-| [API Reference](docs/api-reference.md) | Properties, methods, events, data classes, enums |
-| [Troubleshooting](docs/troubleshooting.md) | Common issues, debug tips, best practices, platform notes |
-| [AI Agent Guide](docs/ai-agent-guide.md) | Integration patterns for AI agents |
-| [Pre-Recording](PreRecording.md) | Pre-recording buffer feature |
+| [Usage Guide](https://github.com/taublast/DrawnUi.Camera/blob/main/docs/usage-guide.md) | Setup, properties, lifecycle, flash, capture, zoom, effects, live processing, permissions, MVVM example, code detection |
+| [Video Recording](https://github.com/taublast/DrawnUi.Camera/blob/main/docs/video-recording.md) | Recording, audio control, real-time processing, GPS & metadata, AudioSampleConverter |
+| [API Reference](https://github.com/taublast/DrawnUi.Camera/blob/main/docs/api-reference.md) | Properties, methods, events, data classes, enums |
+| [Troubleshooting](https://github.com/taublast/DrawnUi.Camera/blob/main/docs/troubleshooting.md) | Common issues, debug tips, best practices, platform notes |
+| [AI Agent Guide](https://github.com/taublast/DrawnUi.Camera/blob/main/docs/ai-agent-guide.md) | Integration patterns for AI agents |
+| [Pre-Recording](https://github.com/taublast/DrawnUi.Camera/blob/main/PreRecording.md) | Pre-recording buffer feature |
 
 ## ToDo
 

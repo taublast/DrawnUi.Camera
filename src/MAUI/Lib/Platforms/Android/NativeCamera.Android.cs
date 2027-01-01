@@ -2372,6 +2372,8 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
     /// </summary>
     public void CreateCameraPreviewSession()
     {
+        _previewRunning = false;
+
         try
         {
             mPreviewRequestBuilder = mCameraDevice.CreateCaptureRequest(CameraTemplate.Preview);
@@ -2703,20 +2705,21 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
     public void TakePicture()
     {
         var callback = mCaptureCallback;
-        if (callback == null || callback.Live)
+        if (callback == null || (callback.Live && _previewRunning))
         {
             CaptureStillImage();
             return;
         }
 
-        // the camera reports On while it still opens: the photo is taken with its first picture
+        // the camera reports On while it still opens, and its preview comes back a moment after a photo
+        // or a recording: the photo is taken as soon as the preview runs
         Task.Run(async () =>
         {
             var from = System.Environment.TickCount64;
             while (System.Environment.TickCount64 - from < 5000)
             {
                 var current = mCaptureCallback;
-                if (current?.Live == true)
+                if (current?.Live == true && _previewRunning)
                     break;
 
                 // a stop the app asked for ends the wait, a restart does not
@@ -2729,6 +2732,9 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
             CaptureStillImage();
         });
     }
+
+    // false while the preview session is being made: its request has no target yet, a photo would fail
+    private volatile bool _previewRunning;
 
     // 1 from the request to the camera until the photo or its failure is reported
     private int _photoPending;
@@ -2827,6 +2833,8 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
 
     void OnCaptureError(Exception e)
     {
+        // before the app hears of it and asks for the next photo
+        _previewRunning = false;
         ReportPhotoFailed(e);
 
         CapturingStill = false;
@@ -2835,6 +2843,7 @@ public partial class NativeCamera : Java.Lang.Object, ImageReader.IOnImageAvaila
 
     void OnCaptureSuccess(CapturedImage result)
     {
+        _previewRunning = false;
         Volatile.Write(ref _photoPending, 0);
         StillImageCaptureSuccess?.Invoke(result);
         CapturingStill = false;

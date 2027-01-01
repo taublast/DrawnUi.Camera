@@ -543,7 +543,17 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
 
     // frames since the camera started, counted up to LiveFrame: the first ones come before the exposure is set
     private int _framesSinceStart;
+
+#if MACCATALYST
+
+    private const int LiveFrame = 20; // a Mac camera opens nearly black and brightens over about 17 frames
+
+#else
+
     private const int LiveFrame = 3;
+
+#endif
+
     private long _framesResetAt;
 
     /// <summary>

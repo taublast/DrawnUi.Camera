@@ -91,6 +91,8 @@ namespace DrawnUi.Camera
                         owner.mPreviewRequest,
                         owner.mCaptureCallback,
                         owner.mBackgroundHandler);
+
+                    owner._previewRunning = true;
                 }
                 catch (Exception e)
                 {

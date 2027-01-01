@@ -39,6 +39,7 @@ Read the [blog article](https://taublast.github.io/posts/VideoRecording) about t
  * iPhone and Mac: stable camera and mode switches while preview is on screen.
  * iPhone and Mac: memory stays level when you take many photos in a row.
  * Android: new `PrepareRecordingShaders()` builds your recording shader ahead. Call it when the user picks a look, and the first clip with it runs smoothly from its first frame.
+ * Android: press the shutter again right after a photo: the next photo is taken as soon as the preview is back.
  * Android: every photo carries its own ISO, exposure time, aperture and focal length.
  * Android: the preview keeps running through long series of clips, also when the app holds on to preview pictures.
  * Android: `TryGetRgba` reads small pictures for AI models safely while a recording starts.

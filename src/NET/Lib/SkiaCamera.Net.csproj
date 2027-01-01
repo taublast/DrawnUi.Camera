@@ -30,6 +30,7 @@
       <PackageProjectUrl>https://github.com/taublast/DrawnUi.Camera</PackageProjectUrl>
       <RepositoryUrl>https://github.com/taublast/DrawnUi.Camera</RepositoryUrl>
       <PackageLicenseExpression>MIT</PackageLicenseExpression>
+      <PackageReadmeFile>README.md</PackageReadmeFile>
       <CreatePackage>false</CreatePackage>
       <GenerateDocumentationFile>true</GenerateDocumentationFile>
       <IncludeSymbols>true</IncludeSymbols>
@@ -59,5 +60,9 @@
     <Target Name="CameraPackNeedsNet11Sdk" BeforeTargets="GenerateNuspec" Condition="!$([MSBuild]::VersionGreaterThanOrEquals('$(NETCoreSdkVersion)', '11.0'))">
       <Error Text="Pack $(MSBuildProjectName) with the .NET 11 SDK (run dev/makenugets.bat, where global.json selects it): SDK $(NETCoreSdkVersion) makes no net11 targets." />
     </Target>
+
+  <ItemGroup>
+    <None Include="..\..\..\README.md" Link="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
 
 </Project>

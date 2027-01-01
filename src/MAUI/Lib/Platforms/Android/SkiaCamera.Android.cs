@@ -101,6 +101,34 @@ public partial class SkiaCamera
             _warmAudio = audio;
             await encoder.InitializeAsync(Path.Combine(dir, "CaptureVideo_warm.mp4"), width, height, fps, audio, rotation);
         });
+        if (_prepareShaders)
+            _ = PrepareShadersAsync(encoder, _warmTask);
+    }
+
+    bool _prepareShaders; // the app asked once: every recorder that waits gets the shaders
+
+    partial void PrepareRecordingShadersNative(ref Task task)
+    {
+        _prepareShaders = true;
+        var encoder = _warmEncoder;
+        var ready = _warmTask;
+        if (encoder != null && ready != null)
+            task = PrepareShadersAsync(encoder, ready);
+    }
+
+    async Task PrepareShadersAsync(AndroidCaptureVideoEncoder encoder, Task ready)
+    {
+        try
+        {
+            await ready.ConfigureAwait(false);
+            await Task.Run(() => encoder.PrepareShaders(() => _warmEncoder == encoder)).ConfigureAwait(false);
+        }
+        catch (Exception e)
+        {
+            // a recorder dropped or taken meanwhile is no failure: the next one is prepared again
+            if (_warmEncoder == encoder)
+                Super.Log($"[SkiaCamera] the recording shaders could not be prepared: {e.Message}");
+        }
     }
 
     /// <summary>

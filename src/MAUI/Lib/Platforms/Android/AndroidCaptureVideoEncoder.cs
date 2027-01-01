@@ -2199,6 +2199,45 @@ namespace DrawnUi.Camera
         /// </summary>
         public T RunOnEncoderThread<T>(Func<T> work) => RunOnGlThread(work);
 
+        /// <summary>
+        /// Draws one frame through RenderFrameForRecording while this recorder waits for its recording, so the driver
+        /// builds the shaders now and not in the first recorded frame. Nothing goes to the codec.
+        /// </summary>
+        internal void PrepareShaders(Func<bool> waits)
+        {
+            if (_gpuEncodingThread == null || !waits())
+                return;
+
+            RunOnGlThread(() =>
+            {
+                if (!waits() || ParentCamera == null || _grContext == null || _skSurface == null)
+                    return;
+
+                MakeCurrent();
+                _grContext.ResetContext();
+                var canvas = _skSurface.Canvas;
+                var state = canvas.Save();
+                try
+                {
+                    _skSurface.Flush();
+                    using var frame = _skSurface.Snapshot();
+                    var full = new SKRect(0, 0, _width, _height);
+                    ParentCamera.RenderFrameForRecording(canvas, frame, full, full);
+                }
+                finally
+                {
+                    canvas.RestoreToCount(state);
+                }
+
+                // drawn for real before the clear: a clear in the same flush would drop the drawing
+                canvas.Flush();
+                _grContext.Flush(true, true);
+                canvas.Clear(SKColors.Black);
+                canvas.Flush();
+                _grContext.Flush();
+            });
+        }
+
         private void RunGlWork()
         {
             while (_glWork.TryDequeue(out var work))

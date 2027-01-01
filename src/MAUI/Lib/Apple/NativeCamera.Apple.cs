@@ -575,7 +575,7 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
 
             var running = State == CameraProcessorState.Enabled;
 
-            if (running && Volatile.Read(ref _framesSinceStart) >= LiveFrame)
+            if (running && Volatile.Read(ref _framesSinceStart) >= LiveFrame && IsPictureExposed())
                 return true;
 
             if (Environment.TickCount64 - Volatile.Read(ref _framesResetAt) >= 2000)
@@ -583,6 +583,28 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
 
             await Task.Delay(10);
         }
+    }
+
+    /// <summary>
+    /// The camera has set its automatic exposure for the picture it sees. An iPhone's front camera sends its first three
+    /// pictures almost 5 stops too dark (ExposureTargetOffset -4.7) and says AdjustingExposure = false meanwhile, so the
+    /// offset decides.
+    /// </summary>
+    private bool IsPictureExposed()
+    {
+#if MACCATALYST
+
+        return true; // LiveFrame covers it
+
+#else
+
+        var device = CaptureDevice;
+
+        return device == null
+               || device.ExposureMode is AVCaptureExposureMode.Locked or AVCaptureExposureMode.Custom
+               || (!device.AdjustingExposure && Math.Abs(device.ExposureTargetOffset) < 0.5f);
+
+#endif
     }
 
     /// <summary>

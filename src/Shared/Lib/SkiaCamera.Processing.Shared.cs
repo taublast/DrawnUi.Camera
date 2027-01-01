@@ -45,6 +45,24 @@ partial class SkiaCamera
     }
 
     /// <summary>
+    /// Builds the shaders of <see cref="RenderFrameForRecording"/> ahead, so the first clip with a new shader runs
+    /// smoothly from its first frame. Call it when the shader changed, best about half a second later, when the user
+    /// has settled on it. Android: it draws one frame on the recorder that waits in video mode, nothing is recorded;
+    /// when no recorder waits yet (photo mode, camera starting), it happens as soon as one does, and again for every
+    /// new one, for example after a camera switch. The preview can skip a few frames meanwhile, and a recording
+    /// started at that moment begins when the shaders are ready. Other platforms: completes at once.
+    /// </summary>
+    /// <returns>Completes when the waiting recorder has the shaders, or at once when none waits.</returns>
+    public Task PrepareRecordingShaders()
+    {
+        Task task = null;
+        PrepareRecordingShadersNative(ref task);
+        return task ?? Task.CompletedTask;
+    }
+
+    partial void PrepareRecordingShadersNative(ref Task task);
+
+    /// <summary>
     /// Draws preview camera frame as background into the canvas that will be used by ProcessPreview
     /// and preview diagnostics.
     /// Override this method to customize the raw preview rendering before any overlays or scaling is applied.

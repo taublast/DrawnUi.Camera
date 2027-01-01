@@ -21,7 +21,7 @@ Use as Camera or a standalone Audio recorder inside any MAUI app by wrapping wit
 - QR code and barcode detection in the live preview, passkey sign-in codes handed to the system (iOS)
 - Built-in permission handling
 
-**.NET 9 apps:** use the 1.10.9.14 camera packages, the last ones with .NET 9 targets. Version 1.11 and later target .NET 10 and .NET 11.
+**.NET 9 apps:** use the 1.10.9.21 camera packages, they have .NET 9 targets. Version 1.11 and later target .NET 10 and .NET 11.
 
 Read the [blog article](https://taublast.github.io/posts/VideoRecording) about the sample app coming along with this repo.
 

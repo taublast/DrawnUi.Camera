@@ -30,6 +30,7 @@ Read the [blog article](https://taublast.github.io/posts/VideoRecording) about t
 
 ## What's New  1.10.9.21
 
+ * Built on DrawnUi 1.10.9.20, with SkiaSharp 4.159 on .NET 10: photos with a shader are always complete on Android. In .NET 10 apps set `Microsoft.Maui.Controls` to 10.0.110 or newer. .NET 9 apps need no change.
  * iPhone and Mac: a clip begins when you press the button, with sound and picture together from the first frame.
  * iPhone and Mac: clips open with a correctly exposed picture, also right after switching between photo and video or between front and back camera.
  * `StartVideoRecording()` called right after a settings change (`CaptureMode`, `Facing`, a format) starts the clip as soon as the camera is back with the new settings. `IsRecording` turns true at that moment.

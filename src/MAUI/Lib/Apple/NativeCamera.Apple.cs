@@ -556,6 +556,12 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
 
     private long _framesResetAt;
 
+    // when a picture of this start last came with its exposure still far off
+    private long _underexposedAt;
+
+    // photos follow a new exposure later than the preview: measured dark at 0 ms, right at 250 ms
+    private const int PhotoFollowsExposureMs = 350;
+
     /// <summary>
     /// The camera reports On before its first picture, and a photo asked for in that moment fails ("Cannot Record").
     /// Waits for the first exposed picture, at most until 2 s after the start: a camera that sends no preview pictures
@@ -575,7 +581,8 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
 
             var running = State == CameraProcessorState.Enabled;
 
-            if (running && Volatile.Read(ref _framesSinceStart) >= LiveFrame && IsPictureExposed())
+            if (running && Volatile.Read(ref _framesSinceStart) >= LiveFrame
+                        && Environment.TickCount64 - Volatile.Read(ref _underexposedAt) >= PhotoFollowsExposureMs)
                 return true;
 
             if (Environment.TickCount64 - Volatile.Read(ref _framesResetAt) >= 2000)
@@ -586,9 +593,8 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
     }
 
     /// <summary>
-    /// The camera has set its automatic exposure for the picture it sees. An iPhone's front camera sends its first three
-    /// pictures almost 5 stops too dark (ExposureTargetOffset -4.7) and says AdjustingExposure = false meanwhile, so the
-    /// offset decides.
+    /// The automatic exposure fits the picture. An iPhone's front camera sends its first three pictures almost 5 stops
+    /// too dark (ExposureTargetOffset -4.7) and says AdjustingExposure = false meanwhile, so the offset decides.
     /// </summary>
     private bool IsPictureExposed()
     {
@@ -602,7 +608,7 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
 
         return device == null
                || device.ExposureMode is AVCaptureExposureMode.Locked or AVCaptureExposureMode.Custom
-               || (!device.AdjustingExposure && Math.Abs(device.ExposureTargetOffset) < 0.5f);
+               || Math.Abs(device.ExposureTargetOffset) < 0.5f;
 
 #endif
     }
@@ -3045,6 +3051,7 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
             _previewTextureSurface = 0;
             _surfaceTextures.Clear();
             _framesSinceStart = 0;
+            Volatile.Write(ref _underexposedAt, 0);
         Volatile.Write(ref _framesResetAt, Environment.TickCount64);
         }
         // Flush texture cache to release memory
@@ -3385,6 +3392,11 @@ public partial class NativeCamera : NSObject, IDisposable, INativeCamera, INotif
                     }
                 }
             }
+
+            // only while a new start settles
+            var frameAt = Environment.TickCount64;
+            if (frameAt - Volatile.Read(ref _framesResetAt) < 2000 && !IsPictureExposed())
+                Volatile.Write(ref _underexposedAt, frameAt);
 
             if (_framesSinceStart < LiveFrame && ++_framesSinceStart == LiveFrame)
                 FormsControl?.OnCameraPictureLive();
